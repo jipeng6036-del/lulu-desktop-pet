@@ -13,10 +13,10 @@ Windows 用户请下载下表的 **Windows x64 免安装 ZIP**，完整解压后
 | 系统 | 最新可下载版本 | 启动 |
 | --- | --- | --- |
 | Windows x64 | [motion.24 R3 · Windows ZIP](https://github.com/jipeng6036-del/lulu-desktop-pet/releases/download/v3.12.0-motion.24-r3/Lulu-3.12.0-motion.24-Windows-x64-R3.zip) | 完整解压，双击 `Lulu/Lulu.exe` |
-| Mac · Apple 芯片（M 系列） | [motion.21 · arm64 预览 ZIP](https://github.com/hac-nui/lulu-desktop-pet/releases/download/v3.12.0-motion.21-macos-arm64-pr.1/Lulu-3.12.0-motion.21-macOS-arm64.zip) | 解压后打开 `Lulu.app` |
+| Mac · Apple 芯片（M 系列） | [motion.24 R3 · arm64 ZIP](https://github.com/hac-nui/lulu-desktop-pet/releases/download/v3.12.0-motion.24-r3-macos-arm64/Lulu-3.12.0-motion.24-R3-macOS-arm64.zip) | 解压后打开 `Lulu.app` |
 | Mac · Intel 芯片 | [motion.19 · x86_64 ZIP](https://github.com/jipeng6036-del/lulu-desktop-pet/releases/download/v3.12.0-motion.20/Lulu-3.12.0-motion.19-macOS-x86_64.zip) | 解压后打开 `Lulu.app` |
 
-Apple 芯片包由贡献者 hac-nui 提供，已在 M4 Pro 上验证，使用临时签名，尚未经过 Apple 公证。[构建与校验记录](https://github.com/jipeng6036-del/lulu-desktop-pet/pull/1) · [Intel 版验收记录](https://github.com/jipeng6036-del/lulu-desktop-pet/blob/main/docs/macos-verification.zh-CN.md)
+Apple 芯片包由贡献者 hac-nui 提供，已在 M4 Pro 上验证，使用临时签名，尚未经过 Apple 公证。[构建与校验记录](https://github.com/hac-nui/lulu-desktop-pet/releases/tag/v3.12.0-motion.24-r3-macos-arm64) · [Intel 版验收记录](https://github.com/jipeng6036-del/lulu-desktop-pet/blob/main/docs/macos-verification.zh-CN.md)
 
 Windows R3 使用 Seedance 重拍了高清待机伸展。噜噜放下双爪后再慢慢睁眼，接回待机姿势。[版本说明、配套源码与校验文件](https://github.com/jipeng6036-del/lulu-desktop-pet/releases/tag/v3.12.0-motion.24-r3)
 

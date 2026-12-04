@@ -3648,8 +3648,9 @@ def run_app(asset_root: Path,smoke_ms: int | None = None,diagnostic_path: Path |
                 for event in ("<ButtonPress-1>","<B1-Motion>","<ButtonRelease-1>"):
                     window.label.bind(event,log_input,add="+")
                 previous_qa_state = None
+                qa_fetch_clicked = False
                 def report_qa_state():
-                    nonlocal previous_qa_state
+                    nonlocal previous_qa_state, qa_fetch_clicked
                     if window.closed:
                         return
                     game = window.fetch_game
@@ -3674,6 +3675,16 @@ def run_app(asset_root: Path,smoke_ms: int | None = None,diagnostic_path: Path |
                             y = round(139 * window.render_scale)
                             window.label.event_generate("<ButtonPress-1>", x=x, y=y)
                             window.label.event_generate("<ButtonRelease-1>", x=x, y=y)
+                    if (MACOS and start_fetch and not qa_fetch_clicked and game is not None
+                            and game.mode == "fetch" and game.phase == FetchPhase.READY
+                            and window.toy_window is not None and window.toy_window.label.winfo_viewable()):
+                        # Exercise the orange's usual click handlers after the toy maps.
+                        toy = window.toy_window
+                        x, y = toy.image.width() // 2, toy.image.height() // 2
+                        point = dict(x=x, y=y, rootx=toy.label.winfo_rootx() + x, rooty=toy.label.winfo_rooty() + y)
+                        qa_fetch_clicked = True
+                        toy.label.event_generate("<ButtonPress-1>", **point)
+                        toy.label.event_generate("<ButtonRelease-1>", **point)
                     root.after(250, report_qa_state)
                 root.after(250, report_qa_state)
         if smoke_ms is not None:

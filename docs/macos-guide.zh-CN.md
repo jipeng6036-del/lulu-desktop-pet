@@ -9,7 +9,7 @@
 - 「大小与屏幕设置」可以选屏幕和调整尺寸。「生活提醒」可以设置或预览提示。
 - 正常运行的偏好保存在 `~/Library/Application Support/LuluPet-Motion-Preview/settings.json`。
 
-当前 Intel 验收包使用临时签名。若系统拦截，请先核对收到的文件与验收记录里的 SHA-256，再按 macOS 对受信任应用的提示处理。正式对外分发时，为各架构包完成 Developer ID 签名和 Apple 公证。 [Apple 关于打开应用的说明](https://support.apple.com/en-us/102445) · [Apple 公证文档](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+当前 Intel 验收包和 Motion 24 R3 Apple 芯片包使用临时签名。若系统拦截，请先核对收到的文件与验收记录里的 SHA-256，再按 macOS 对受信任应用的提示处理。正式对外分发时，为各架构包完成 Developer ID 签名和 Apple 公证。 [Apple 关于打开应用的说明](https://support.apple.com/en-us/102445) · [Apple 公证文档](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 ## 设计
 
@@ -38,7 +38,7 @@ export TK_LIBRARY="$python_base/lib/tk8.6"
 
 ## 在对应芯片实机验收
 
-在与构建相同的架构上运行这套检查。验证器从 ZIP 解包，经 LaunchServices 启动软件，并检查签名、Mach-O 架构、自带 Tcl/Tk、菜单栏、动画解码、橘子游戏和杯子气泡。验收调用使用临时会话，并在捧杯等待时模拟点击，检查回复气泡。
+在与构建相同的架构上运行这套检查。验证器从 ZIP 解包，经 LaunchServices 启动软件，并检查签名、Mach-O 架构、自带 Tcl/Tk、菜单栏和动画解码。临时会话会点击橘子并记录从投出到送回的各阶段，也会在捧杯等待时模拟点击，检查回复气泡。
 
 ```sh
 arch=$(.venv/bin/python -c 'import platform; print(platform.machine())')

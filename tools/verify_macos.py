@@ -30,7 +30,7 @@ FAT_HEADERS = {
 }
 SMOKE_SESSIONS = {
     "desktop": (1800,),
-    "orange_fetch": (6500, "--qa-window", "--try-fetch"),
+    "orange_fetch": (28000, "--qa-window", "--try-fetch"),
     "cup_story": (9000, "--qa-window", "--try-cup-story"),
 }
 
@@ -180,7 +180,8 @@ def smoke_session(bundle: Path, executable: Path, work: Path, name: str,
     }
     if name == "orange_fetch":
         played = [state for state in states if state.get("game_mode") == "fetch"]
-        checks["orange_fetch_progressed"] = len({state.get("game_phase") for state in played}) >= 2
+        phases = {state.get("game_phase") for state in played}
+        checks["orange_fetch_completed"] = {"ready", "flight", "chase", "pickup", "carry", "deliver"} <= phases
     elif name == "cup_story":
         checks["cup_story_progressed"] = {"story-cup-enter", "story-cup-steady", "story-cup-wait"} <= {
             state.get("action") for state in states}
