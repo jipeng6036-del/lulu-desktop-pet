@@ -482,10 +482,11 @@ class SettingsFlowTests(TestCase):
                              if key == "meal"))
         self.assertEqual(w.life.model.__dict__, before)
         self.assertEqual(p.remaining["meal"].get(), "关闭")
-        with patch("lulu_pet.life_controller.datetime", wraps=datetime) as dates:
-            dates.now.return_value = local
+        # Applying and refreshing both derive the local date from wall time.
+        # Keep them on the same Sunday as the draft, even across a real midnight.
+        with patch("lulu_pet.life_controller.time.time", return_value=local.timestamp()):
             s.apply_button.invoke()
-        self.root.update()
+            self.root.update()
         self.assertFalse(s.dirty)
         self.assertEqual(p.calendar_times["meal"].get(), "12:30")
         self.assertEqual(p.date_hints["meal"].cget("text"), "下次 · 下周三")
