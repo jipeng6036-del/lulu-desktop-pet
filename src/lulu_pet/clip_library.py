@@ -7,6 +7,8 @@ from io import BytesIO
 from zipfile import ZipFile, BadZipFile
 import logging
 from pathlib import Path
+import time
+import zlib
 
 from lulu_pet.interaction import GaitTargets
 
@@ -16,23 +18,29 @@ from PIL import Image
 LOGGER=logging.getLogger(__name__)
 PREPARED_FRAME_LIMIT = 192
 PAGE_ARCHIVE_LIMIT = 4
+PAGE_CACHE_LIMIT = 18
+RECHECK_SECONDS = 5
 
 
 class ClipLibrary:
-    def __init__(self, root: Path, cache_limit: int = 2, *, compact: bool = False) -> None:
+    def __init__(self, root: Path, cache_limit: int = 2, *, compact: bool = False,
+                 page_cache_limit: int = PAGE_CACHE_LIMIT) -> None:
         self.root=root
         self.cache_limit=max(1,cache_limit)
+        self.page_cache_limit = max(1, page_cache_limit)
         self.compact = compact
         self.cache=OrderedDict()
         self.prepared = {}
-        self.failed=set()
+        self.failed = {}
         self.specs={}
         self.pages=OrderedDict()
         self._page_archives: OrderedDict[str, ZipFile] = OrderedDict()
+        self._page_sources = {}
         self.unavailable_pages=set()
+        self._broken_archives = {}
         self.detail_key=None
         self.detail_atlas=None
-        self.detail_failed=set()
+        self.detail_failed = {}
         self.fps=30
         self.columns=8
         try:
@@ -65,17 +73,31 @@ class ClipLibrary:
                 if im.size != size:
                     raise ValueError("Unexpected motion frame size")
                 frame=im.convert("RGBA")
-        except (OSError,ValueError,KeyError,RuntimeError,BadZipFile):
+        except (OSError, ValueError, KeyError, RuntimeError, EOFError, BadZipFile, zlib.error):
             self.unavailable_pages.add(filename)
+            self._broken_archives[filename] = self._file_state(filename)
             broken = self._page_archives.pop(filename, None)
             if broken is not None:
                 broken.close()
+            # No frame from this archive can be reached while the atlas is
+            # the fallback. Drop both references, including partially filled loops.
+            for key in tuple(self.pages):
+                if key[0] == filename:
+                    del self.pages[key]
+            for clip, cached in tuple(self.cache.items()):
+                if isinstance(cached, dict) and self.specs[clip].get("pages") == filename:
+                    del self.cache[clip]
             return None
         frame.info["lulu_frame"]=(name,index)
         self.pages[key]=frame
-        while len(self.pages)>18:
-            self.pages.popitem(last=False)
+        self.trim_pages(self.page_cache_limit)
         return frame
+
+    def trim_pages(self, limit):
+        """Retain the most recently used decoded poses, without reopening archives."""
+        limit = max(0, limit)
+        while len(self.pages) > limit:
+            self.pages.popitem(last=False)
 
     def close(self) -> None:
         """Release cached page archives and decoded images."""
@@ -83,10 +105,57 @@ class ClipLibrary:
             _, archive = self._page_archives.popitem()
             archive.close()
         self.pages.clear()
+        self._page_sources.clear()
         self.cache.clear()
         self.prepared.clear()
+        self.failed.clear()
+        self.detail_failed.clear()
+        self.unavailable_pages.clear()
+        self._broken_archives.clear()
         self.detail_key = None
         self.detail_atlas = None
+
+    def _file_state(self, file):
+        try:
+            info = (self.root / file).stat()
+            return file, info.st_size, info.st_mtime_ns, info.st_ino
+        except (OSError, ValueError):
+            return file, None
+
+    def _check_archive(self, file):
+        # A bad ZIP may have been repaired before its fallback atlas was
+        # evicted. Check the ZIP's own failure stamp on that cache miss.
+        if isinstance(file, str) and file in self._broken_archives:
+            if self._file_state(file) != self._broken_archives[file]:
+                self.unavailable_pages.discard(file)
+                del self._broken_archives[file]
+
+    def _source_state(self, name, detail):
+        spec = self.specs[name]
+        sources = ("detail_pages", "detail_file") if detail else ("pages", "file", "fallback_file")
+        state = []
+        for key in sources:
+            file = spec.get(key)
+            if not isinstance(file, str) or not file or Path(file).name != file:
+                continue
+            state.append(self._file_state(file))
+        return state
+
+    def _waiting_for_repair(self, name, *, detail=False):
+        # Only failed clips stat their sources, and only while requested.
+        # Never reopen an unchanged broken atlas on the animation clock.
+        failures = self.detail_failed if detail else self.failed
+        retry_at, previous = failures[name]
+        now = time.monotonic()
+        if now < retry_at:
+            return True
+        if self._source_state(name, detail) == previous:
+            failures[name] = now + RECHECK_SECONDS, previous
+            return True
+        del failures[name]
+        if not detail:
+            self._page_sources.pop(name, None)
+        return False
 
     def hit_targets(self, token):
         if not token:
@@ -104,11 +173,13 @@ class ClipLibrary:
         name,index=token
         spec=self.specs.get(name,{})
         file=spec.get("detail_file")
-        if not file or name in self.detail_failed:
+        if not file or (name in self.detail_failed and self._waiting_for_repair(name, detail=True)):
             return None
         count=spec["frames"]
         if type(index) is not int or not 0<=index<count:
             return None
+        if self._broken_archives and name != self.detail_key:
+            self._check_archive(spec.get("detail_pages"))
         frame = self.detail_page(name, index)
         if frame is not None:
             return frame
@@ -122,7 +193,7 @@ class ClipLibrary:
                     self.detail_atlas=image.convert("RGBA")
                 self.detail_key=name
             except (OSError,ValueError,TypeError):
-                self.detail_failed.add(name)
+                self.detail_failed[name] = time.monotonic()+RECHECK_SECONDS, self._source_state(name, True)
                 return None
         x=index%self.columns*384
         y=index//self.columns*416
@@ -173,17 +244,54 @@ class ClipLibrary:
                 frames.append(frame)
         return frames
 
+    def _base_page(self, name, spec, index, loop):
+        filename = spec["pages"]
+        source = spec.get("file")
+        # Validate a replacement before either cache can serve it. A changed
+        # source invalidates the page selection even with an open ZIP handle.
+        identity = source, filename, spec["frames"]
+        selection = self._page_sources.get(name)
+        if selection is None or selection[0] != identity:
+            self.cache.pop(name, None)
+            usable = ("fallback_file" not in spec or
+                      isinstance(source, str) and Path(source).name == source and (self.root / source).is_file())
+            self._page_sources[name] = selection = identity, usable
+        if not selection[1]:
+            return None
+        cached = self.cache.get(name)
+        if cached is not None:
+            if not isinstance(cached, dict):
+                return None  # Already using a full atlas after a page failure.
+            self.cache.move_to_end(name)
+            if index in cached:
+                return cached[index]
+        elif self._broken_archives:
+            self._check_archive(filename)
+        frame = self._page(name, index, filename, (192, 208))
+        if frame is None:
+            self.cache.pop(name, None)
+        elif loop and not self.compact and spec["frames"] > self.page_cache_limit and self.cache_limit > 0:
+            # Fill long loops lazily under the same atlas budget. A small
+            # rolling page cache alone would decode every frame on every lap.
+            self.cache.setdefault(name, {})[index] = frame
+            while len(self.cache) > self.cache_limit:
+                self.cache.popitem(last=False)
+        return frame
+
     def frame(self, name: str, age: float, loop: bool = False) -> Image.Image | None:
-        if name not in self.specs or name in self.failed:
+        if name not in self.specs or (name in self.failed and self._waiting_for_repair(name)):
             return None
         spec=self.specs[name]
         count=spec.get("frames")
         if spec.get("pages") and type(count) is int and 0<count<=180:
             index=max(0,int(age*self.fps+1e-6))
             index=index%count if loop else min(count-1,index)
-            frame=self._page(name,index,spec["pages"],(192,208))
+            frame=self._base_page(name, spec, index, loop)
             if frame is not None:return frame
-        if name not in self.prepared and name not in self.cache:
+        if name not in self.prepared and not isinstance(self.cache.get(name), list):
+            # A frame-indexed loop is not a complete atlas. It cannot be
+            # indexed by list length when the caller disables page loading.
+            self.cache.pop(name, None)
             try:
                 spec=self.specs[name]
                 count=spec["frames"]
@@ -200,7 +308,7 @@ class ClipLibrary:
                 while len(self.cache)>self.cache_limit:
                     self.cache.popitem(last=False)
             except (OSError,ValueError,KeyError,TypeError) as error:
-                self.failed.add(name)
+                self.failed[name] = time.monotonic()+RECHECK_SECONDS, self._source_state(name, False)
                 LOGGER.warning("Clip %s failed; using legacy pose: %s",name,error)
                 return None
         frames = self.prepared.get(name)

@@ -45,6 +45,23 @@ class PreferencesTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
+    def test_writing_never_replaces_an_unreadable_or_newer_document(self):
+        samples = (b'{"version":3,', b'{"version":4,"future":true}', b'\xff\x00',
+                   b'{"version":3,"size_percent":false}', b" "*65536+b"{}",
+                   b'{"version":3,"unused":'+b"["*2000+b"]"*2000+b"}",
+                   b'{"version":3,"reminder_state":{"water_due":'+b'9'*500+b'}}')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"settings.json"
+            for raw in samples:
+                with self.subTest(sample=raw[:36]):
+                    path.write_bytes(raw)
+                    with self.assertRaises(PreferencesError):
+                        load_preferences(path)
+                    with self.assertRaises(PreferencesError):
+                        save_preferences(path, Preferences())
+                    self.assertEqual(path.read_bytes(), raw)
+                    self.assertEqual(list(path.parent.iterdir()), [path])
+
 
 if __name__ == "__main__":
     unittest.main()

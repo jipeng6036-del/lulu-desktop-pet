@@ -23,8 +23,9 @@ class DragGestureTests(unittest.TestCase):
         self.window.close()
 
     def event_at(self, x, y):
-        return SimpleNamespace(x_root=self.window.label.winfo_rootx() + x,
-                               y_root=self.window.label.winfo_rooty() + y)
+        label = self.window.label
+        return SimpleNamespace(x_root=label.winfo_rootx() + round(x * label.winfo_width() / 192),
+                               y_root=label.winfo_rooty() + round(y * label.winfo_height() / 208))
 
     def test_large_pull_from_head_moves_the_pet(self):
         press = self.event_at(96, 65)
@@ -165,8 +166,9 @@ class DragGestureTests(unittest.TestCase):
         self.window._return_to_corner()
         self.root.update_idletasks()
         work = self.window.region.display(self.window.display_id).work
+        width, height = self.root.winfo_width(), self.root.winfo_height()
         self.assertEqual(self.window.home_position,
-                         Point(work.right - 192 - 120, work.bottom - 208 - 120))
+                         Point(work.right - width - 120, work.bottom - height - 120))
 
 
 if __name__ == "__main__":

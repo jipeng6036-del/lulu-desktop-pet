@@ -70,6 +70,89 @@ class PrecisionRollTests(unittest.TestCase):
         self.assertGreater(lane.start.x - lane.distance - lane.radius, work.x)
         self.assertIsNone(RollLane.on_display(Rect(0, 0, 490, 550), Rect(50, 40, 384, 416), 414, 2))
 
+    def test_keyboard_power_uses_the_same_lane_physics_for_both_directions(self):
+        for position in (-1450, -480):
+            with self.subTest(actor=position):
+                work = Rect(-1600, 0, 1600, 900)
+                lane = RollLane.on_display(work, Rect(position, 220, 384, 416), 594, 2)
+                game = PrecisionRoll(lane, 0)
+                for index, steps in enumerate((13, 18, 15)):
+                    now = index*4
+                    for _ in range(steps):
+                        self.assertTrue(game.adjust_power(now, 1))
+                    self.assertAlmostEqual(game.power, steps*.05)
+                    self.assertTrue(game.launch_from_keys(now+.1))
+                    self.assertFalse(game.launch_from_keys(now+.2))
+                    self.assertFalse(game.adjust_power(now+.2, 1))
+                    self.assertEqual(game.shots, index+1)
+                    game.advance(now+2)
+                    self.assertEqual(game.score, index+1)
+                    self.assertAlmostEqual(game.x, lane.start.x+lane.direction*lane.distance*(steps*.05)**2)
+                    game.advance(now+3.5)
+                self.assertEqual(game.phase, RollPhase.RESULTS)
+
+    def test_a_pointer_can_take_the_prepared_ball_without_jumping_or_firing_twice(self):
+        game = self.game
+        for _ in range(12):
+            game.adjust_power(0, 1)
+        before = game.ball_position
+        self.assertTrue(game.grab(1, before))
+        game.drag(before)
+        self.assertEqual(game.ball_position, before)
+        self.assertFalse(game.adjust_power(1.1, -1))
+        self.assertFalse(game.launch_from_keys(1.2))
+        self.assertEqual(game.shots, 0)
+        game.release(1.3, before)
+        self.assertEqual(game.shots, 1)
+        self.assertAlmostEqual(game.power, .60)
+
+    def test_removing_the_last_step_returns_the_ball_to_ready(self):
+        game = self.game
+        self.assertTrue(game.adjust_power(1, 1))
+        self.assertTrue(game.adjust_power(2, -1))
+        self.assertEqual(game.phase, RollPhase.READY)
+        self.assertFalse(game.keyboard_aim)
+        self.assertFalse(game.launch_from_keys(3))
+        self.assertEqual(game.phase_at, 2)
+        self.assertEqual(game.ball_position, game.lane.start)
+
+    def test_a_late_pointer_cannot_revive_an_expired_turn_between_ticks(self):
+        for step in ("grab", "take_over", "release", "cancel"):
+            with self.subTest(step=step):
+                game = PrecisionRoll(self.game.lane, 100)
+                point = game.ball_position
+                if step == "take_over":
+                    self.assertTrue(game.adjust_power(100, 1))
+                elif step in ("release", "cancel"):
+                    self.assertTrue(game.grab(100, point))
+                    point = Point(point.x - game.lane.direction * game.lane.pull_limit, point.y)
+                    game.drag(point)
+                now = 100 + game.input_seconds
+                if step == "release":
+                    game.release(now, point)
+                elif step == "cancel":
+                    game.cancel_aim(now)
+                else:
+                    self.assertFalse(game.grab(now, point))
+                game.advance(now)
+                self.assertEqual(game.phase, RollPhase.CLOSED)
+                self.assertEqual(game.shots, 0)
+
+    def test_power_limits_timeout_and_a_short_press_never_spend_a_shot(self):
+        game = self.game
+        self.assertFalse(game.launch_from_keys(0))
+        game.adjust_power(.1, 1)
+        game.launch_from_keys(.2)
+        self.assertEqual(game.phase, RollPhase.READY)
+        self.assertEqual(game.shots, 0)
+        for _ in range(25):
+            game.adjust_power(1, 1)
+        self.assertEqual(game.power, 1)
+        self.assertFalse(game.adjust_power(44, 1))
+        game.advance(46)
+        self.assertEqual(game.phase, RollPhase.CLOSED)
+        self.assertFalse(game.launch_from_keys(47))
+
 
 class IdleHabitsTests(unittest.TestCase):
     def test_authored_pool_offers_both_in_normal_and_neither_in_work_or_reduced(self):

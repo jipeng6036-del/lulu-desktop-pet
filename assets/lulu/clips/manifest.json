@@ -74,15 +74,18 @@
       "detail_pages": "feed-close-motion22-2x-pages.zip"
     },
     "sleep-enter": {
+      "pages": "sleep-enter-r4-motion-pages.zip",
       "file": "sleep-enter-r4-motion.webp",
       "frames": 45,
       "fallback_file": "sleep-enter-motion14-seat.webp"
     },
     "sleep-loop": {
+      "pages": "sleep-loop-pages.zip",
       "file": "sleep-loop.webp",
       "frames": 96
     },
     "wake": {
+      "pages": "wake-r5-pages.zip",
       "file": "wake-r5.webp",
       "frames": 48,
       "fallback_file": "wake-motion14-palm-edges.webp"
@@ -411,6 +414,7 @@
       "fallback_file": "dance-sway-right-short.webp"
     },
     "rest-stretch": {
+      "pages": "rest-stretch-motion7-habits-pages.zip",
       "frames": 90,
       "detail_file": "rest-stretch-motion24-2x.webp",
       "detail_pages": "rest-stretch-motion24-2x-pages.zip",
@@ -534,6 +538,7 @@
       "brush_join": 8
     },
     "look-far": {
+      "pages": "look-far-r4-pages.zip",
       "file": "look-far-r4.webp",
       "frames": 60
     },
@@ -593,6 +598,7 @@
     },
     "gait-right": {
       "file": "gait-right-r5.webp",
+      "pages": "gait-right-r5-pages.zip",
       "frames": 103,
       "cycle_distance": 55,
       "hit_targets": [
@@ -2468,6 +2474,7 @@
     },
     "gait-left": {
       "file": "gait-left-r5.webp",
+      "pages": "gait-left-r5-pages.zip",
       "frames": 103,
       "cycle_distance": 72,
       "hit_targets": [
@@ -4337,6 +4344,7 @@
     },
     "nuzzle-to-lift": {
       "file": "nuzzle-to-lift.webp",
+      "pages": "nuzzle-to-lift-pages.zip",
       "frames": 105
     },
     "rise-to-hand": {
@@ -9691,6 +9699,7 @@
       "pages": "brush-lift-settle-1-repair-motion18.zip"
     },
     "act-balance": {
+      "pages": "act-balance-motion10-pages.zip",
       "file": "act-balance-motion10.webp",
       "frames": 90,
       "hit_targets": [

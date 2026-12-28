@@ -84,6 +84,21 @@ class OrangeMenuPaintTests(unittest.TestCase):
         self.assertIsNone(self.window.fetch_game)
         self.assertIsNone(self.window.gift_region)
 
+    def test_soak_checks_the_visible_gift_and_the_game_result(self):
+        from tools.soak_stories import accept_visible_gift
+
+        w = self.window
+        game = self.start_gift_at(1.3)
+        self.assertIsNone(w.toy_window)
+        with patch.object(w, "_gift_at", return_value=False):
+            self.assertFalse(accept_visible_gift(w))
+        self.assertEqual(game.phase, GroundPhase.WAIT)
+        with patch("time.monotonic", return_value=101.31):
+            self.assertTrue(accept_visible_gift(w))
+        self.assertEqual(game.phase, GroundPhase.BACK)
+        self.assertTrue(game.success)
+        self.assertFalse(accept_visible_gift(w))
+
     def test_waiting_orange_hits_only_its_exposed_pixels_then_removes_them(self):
         for direction in (-1, 1):
             with self.subTest(direction=direction):

@@ -85,6 +85,8 @@ class PersonalCompanionTests(unittest.TestCase):
 class DailyGreetingTests(unittest.TestCase):
     def open_once(self, path, day):
         root = tk.Tk()
+        root.withdraw()
+        root.update_idletasks()  # Deliver the initial theme change before this short-lived Tk is destroyed.
         with patch("lulu_pet.pet_window.date") as calendar:
             calendar.today.return_value = day
             window = PetWindow(root, desktop_tests.ASSETS, settings_path=path)

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import tkinter as tk
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,157 @@ class GroundWindowTests(unittest.TestCase):
             self.window._advance_fetch(now, 1 / 30)
             self.window._show_current_frame()
         self.root.update_idletasks()
+
+    def wait_for_pass(self, game, now):
+        for frame in range(1, 361):
+            at = now+frame/30
+            self.window._advance_fetch(at, 1/30)
+            if game.phase == GroundPhase.WAIT:
+                self.root.update_idletasks()
+                return at
+        self.fail(f"Pass did not stop for input, phase was {game.phase}")
+
+    def test_space_returns_each_pass_once_and_early_holds_do_not_play_the_next_round(self):
+        w = self.window
+        now = 100
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_fetch("pass")
+            w.label.focus_force()
+            self.root.update()
+            game, toy = w.fetch_game, w.toy_window
+            w.label.event_generate("<KeyPress-space>")
+            for i in range(3):
+                now = self.wait_for_pass(game, now)
+                self.assertEqual(game.round_index, i)
+                self.assertIn("空格", w.game_card.key[1])
+                self.assertIn(f"{i+1}/3", w.game_card.key[0])
+                w.label.event_generate("<KeyPress-space>")
+                self.assertEqual(game.phase, GroundPhase.WAIT)
+                w.label.event_generate("<KeyRelease-space>")
+                w.label.event_generate("<Control-space>")
+                self.assertEqual(game.phase, GroundPhase.WAIT)
+                w.label.event_generate("<KeyPress-space>")
+                self.assertEqual(game.phase, GroundPhase.BACK)
+                self.assertIsNone(w.game_card)
+                self.assertIs(w.toy_window, toy)
+                self.assertEqual(len(game.space.bodies), 1)
+            w.label.event_generate("<KeyRelease-space>")
+            for _ in range(360):
+                now += 1/30
+                w._advance_fetch(now, 1/30)
+                if not game.active:
+                    break
+            self.assertEqual(game.round_index, 3)
+            self.assertFalse(game.active)
+            self.assertIsNone(w.fetch_game)
+            self.assertIsNone(w.game_card)
+            self.assertEqual(w.bond.games, 3)
+
+    def check_late_pass(self, using_key):
+        w = self.window
+        now = 100
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_fetch("pass")
+            game = w.fetch_game
+            now = self.wait_for_pass(game, now)+8.01
+            if using_key:
+                w.label.focus_force()
+                self.root.update()
+                w.label.event_generate("<KeyPress-space>")
+                w.label.event_generate("<KeyRelease-space>")
+            else:
+                w._grab_toy(game.ball_position)
+            self.assertEqual(game.phase, GroundPhase.RETIRE)
+            self.assertEqual(game.opacity, 1.0)
+            self.assertEqual(game.round_index, 0)
+            self.assertIsNone(w.game_card)
+
+    def test_a_late_key_cannot_revive_a_timed_out_pass(self):
+        self.check_late_pass(True)
+
+    def test_a_late_click_cannot_revive_a_timed_out_pass(self):
+        self.check_late_pass(False)
+
+    def test_fetch_hint_does_not_age_on_focus_changes_during_pause(self):
+        w = self.window
+        now = 100
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_fetch()
+            w.paused_var.set(True)
+            w._toggle_paused()
+            card = w.game_card
+            self.assertIsNotNone(card)
+            now += 30
+            w._refresh_game_hints()
+            self.assertIs(w.game_card, card)
+            w.paused_var.set(False)
+            w._toggle_paused()
+            self.assertIs(w.game_card, card)
+
+    def test_holding_space_during_pause_never_plays_the_resumed_turn(self):
+        w = self.window
+        now = 100
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_fetch("pass")
+            w.label.focus_force()
+            self.root.update()
+            game = w.fetch_game
+            now = self.wait_for_pass(game, now)
+            w.paused_var.set(True)
+            w._toggle_paused()
+            self.assertIn("暂停", w.game_card.key[1])
+            self.assertNotIn("空格", w.game_card.key[1])
+            w.label.event_generate("<KeyPress-space>")
+            now += 90
+            self.assertEqual(game.phase, GroundPhase.WAIT)
+            w.paused_var.set(False)
+            w._toggle_paused()
+            self.assertIn("空格", w.game_card.key[1])
+            w.label.event_generate("<KeyPress-space>")
+            self.assertEqual(game.phase, GroundPhase.WAIT)
+            w.label.event_generate("<KeyRelease-space>")
+            w.label.event_generate("<KeyPress-space>")
+            w.label.event_generate("<KeyRelease-space>")
+            self.assertEqual(game.phase, GroundPhase.BACK)
+            self.assertIsNone(w.game_card)
+
+    def test_pass_does_not_capture_keys_from_an_editor_and_can_regain_focus(self):
+        w = self.window
+        now = 100
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_fetch("pass")
+            game = w.fetch_game
+            now = self.wait_for_pass(game, now)
+            other = tk.Toplevel(self.root)
+            field = tk.Entry(other)
+            field.pack()
+            self.root.update()
+            try:
+                field.focus_force()
+                self.root.update()
+                self.assertNotIn("空格", w.game_card.key[1])
+                field.event_generate("<KeyPress-space>")
+                field.event_generate("<KeyRelease-space>")
+                self.assertEqual(field.get(), " ")
+                self.assertEqual(game.phase, GroundPhase.WAIT)
+                x, y = w.label.winfo_width()//2, w.label.winfo_height()//2
+                w.label.event_generate("<ButtonPress-1>", x=x, y=y)
+                w.label.event_generate("<ButtonRelease-1>", x=x, y=y)
+                self.root.update()
+                self.assertTrue(w.game_keys.focused())
+                self.assertIs(w.fetch_game, game)
+                self.assertIn("空格", w.game_card.key[1])
+                self.assertIsNone(w.drag_offset)
+                # Windows may activate the pet before delivering the press.
+                w.label.event_generate("<ButtonPress-1>", x=x, y=y)
+                w.label.event_generate("<ButtonRelease-1>", x=x, y=y)
+                self.root.update()
+                self.assertIs(w.fetch_game, game)
+                w.label.event_generate("<KeyPress-space>")
+                w.label.event_generate("<KeyRelease-space>")
+                self.assertEqual(game.phase, GroundPhase.BACK)
+            finally:
+                other.destroy()
 
     def test_pass_uses_actual_toy_click_and_keeps_one_prop_during_repeated_requests(self):
         with patch("lulu_pet.pet_window.time.monotonic", return_value=100):

@@ -22,6 +22,7 @@ class RestSession:
         self.suspended_at = None
         self.settled = False
         self.settle_after = 3.0
+        self.work_break = True
 
     def invite(self, now):
         if self.phase != RestPhase.IDLE or self.suspended_at is not None:
@@ -49,12 +50,13 @@ class RestSession:
             raise ValueError("Unknown rest response")
         return choice
 
-    def start(self, now, minutes, prepare_seconds=3.0):
+    def start(self, now, minutes, prepare_seconds=3.0, *, work_break=True):
         if type(minutes) is not int or not 1 <= minutes <= 30:
             raise ValueError("Rest duration must be 1 to 30 minutes")
         if self.phase in {RestPhase.RESTING, RestPhase.FINISH} or self.suspended_at is not None:
             return False
         self.phase = RestPhase.RESTING
+        self.work_break = work_break
         self.started_at = now
         self.rest_until = now + minutes * 60
         self.snooze_until = None
@@ -85,8 +87,14 @@ class RestSession:
         return None
 
     def suspend(self, now):
-        if self.suspended_at is None:
-            self.suspended_at = now
+        # Once expired, only presentation can be pending. Freezing FINISH
+        # would also block unrelated reminders indefinitely.
+        if self.suspended_at is not None or self.phase == RestPhase.FINISH:
+            return
+        if self.phase == RestPhase.RESTING and now >= self.rest_until:
+            self.phase = RestPhase.FINISH
+            return
+        self.suspended_at = now
 
     def resume(self, now):
         if self.suspended_at is None:
@@ -109,4 +117,5 @@ class RestSession:
         self.phase = RestPhase.IDLE
         self.rest_until = None
         self.snooze_until = None
+        self.suspended_at = None
         self.settled = False

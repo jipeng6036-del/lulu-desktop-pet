@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import unittest
 
 from lulu_pet.life_reminders import ReminderOptions, ReminderSnapshot, ReminderScheduler
@@ -107,6 +107,48 @@ class ReminderSchedulerTests(unittest.TestCase):
         self.assertEqual(self.scheduler.next_due("water"), 3720)
         self.assertEqual(self.scheduler.next_due("toilet"), 5400)
 
+    def test_manual_undo_restores_the_old_deadline_not_the_old_duration(self):
+        clock = self.scheduler
+        self.advance_to(120)
+        self.assertTrue(clock.mark_done("water", 120, manual=True))
+        self.assertEqual(clock.undoable(121), "water")
+        self.assertFalse(clock.undo_manual("toilet", 122))
+        self.assertTrue(clock.undo_manual("water", 123))
+        self.assertEqual(clock.remaining("water", 123), 3477)
+        self.assertEqual(clock.next_due("toilet"), 5400)
+        self.assertIsNone(clock.undoable(123))
+        self.assertFalse(clock.undo_manual("water", 123))
+
+    def test_undo_never_overwrites_a_later_record_edit_or_dnd(self):
+        clock = self.scheduler
+        self.advance_to(120)
+        clock.mark_done("water", 120, manual=True)
+        clock.mark_done("toilet", 121, manual=True)
+        self.assertFalse(clock.undo_manual("water", 125))
+        self.assertIsNone(clock.undoable(131))
+        self.assertFalse(clock.undo_manual("toilet", 131))
+        clock.mark_done("water", 132, manual=True)
+        clock.configure(replace(clock.options, water_minutes=10), 133)
+        self.assertFalse(clock.undo_manual("water", 134))
+        self.assertEqual(clock.next_due("water"), 733)
+        clock.mark_done("water", 135, manual=True)
+        clock.mute_until(self.wall+1800)
+        self.assertFalse(clock.undo_manual("water", 136))
+        self.assertIsNone(clock.undoable(136))
+        self.assertEqual(clock.muted_until, self.wall+1800)
+
+    def test_manual_undo_is_session_only_and_cannot_reopen_a_prompt(self):
+        clock = self.scheduler
+        self.advance_to(120)
+        clock.mark_done("water", 120, manual=True)
+        saved = clock.snapshot(121, self.wall+121)
+        restored = ReminderScheduler(0, self.wall+122, clock.options, saved)
+        self.assertIsNone(restored.undoable(1))
+        self.assertAlmostEqual(restored.remaining("water", 1), 3597)
+        clock.mark_done("water", 122)
+        self.assertFalse(clock.undo_manual("water", 123))
+        self.assertFalse(clock.pending)
+
     def test_dnd_expires_without_replaying_old_reminders(self):
         self.scheduler.mute_until(self.wall+4000)
         self.assertIsNone(self.advance_to(3990))
@@ -122,6 +164,46 @@ class ReminderSchedulerTests(unittest.TestCase):
         self.assertTrue(options.is_active(datetime(2026, 10, 24, 1)))
         self.assertFalse(options.is_active(datetime(2026, 10, 24, 23)))
         self.assertFalse(options.is_active(datetime(2026, 10, 23, 12)))
+
+    def test_interval_forecast_matches_actual_continuous_ticks_across_gaps(self):
+        friday = datetime(2026, 12, 25)
+        for hour, minute, start, end, weekdays, length, expected, reset in (
+                (17, 55, 540, 1080, True, 60, (3, 10, 0), True),
+                (17, 0, 540, 1080, False, 60, (1, 10, 0), True),
+                (16, 59, 540, 1080, False, 60, (0, 17, 59), False),
+                (8, 30, 540, 1080, True, 60, (0, 10, 0), True),
+                (23, 30, 1320, 360, True, 60, (1, 0, 30), False),
+                (23, 30, 0, 0, True, 60, (3, 1, 0), True),
+                (23, 30, 0, 0, False, 60, (1, 0, 30), False),
+                (11, 55, 721, 720, False, 15, (0, 12, 16), True)):
+            with self.subTest(hour=hour, start=start, end=end, weekdays=weekdays):
+                local = friday.replace(hour=hour, minute=minute)
+                options = ReminderOptions(schedule_enabled=True, weekdays_only=weekdays,
+                                          start_minute=start, end_minute=end, water_minutes=length,
+                                          toilet_enabled=False)
+                model = ReminderScheduler(0, local.timestamp(), options)
+                model.advance(0, local.timestamp(), local)
+                before = model.snapshot(0, local.timestamp()), model.revision
+                due, restarted = options.interval_forecast(local, model.remaining("water", 0), length*60)
+                self.assertEqual((due, restarted), (friday + timedelta(days=expected[0], hours=expected[1],
+                                                                       minutes=expected[2]), reset))
+                self.assertEqual((model.snapshot(0, local.timestamp()), model.revision), before)
+                for tick in range(30, 3*86400+30, 30):
+                    current = local + timedelta(seconds=tick)
+                    if model.advance(tick, current.timestamp(), current):
+                        self.assertEqual(current, due)
+                        self.assertEqual(model.pending, ("water",))
+                        break
+                else:
+                    self.fail("forecast did not produce an offer")
+
+    def test_short_schedule_keeps_a_live_snooze_but_cannot_fit_a_full_interval(self):
+        options = ReminderOptions(schedule_enabled=True, start_minute=540, end_minute=570)
+        local = datetime(2026, 12, 25, 9, 20)
+        self.assertEqual(options.interval_forecast(local, 300, 3600), (local+timedelta(minutes=5), False))
+        for interval in (1800, 3600):
+            self.assertEqual(options.interval_forecast(local, 600, interval), (None, True))
+        self.assertEqual(options.interval_forecast(local, 900, 300), (datetime(2026, 12, 26, 9, 5), True))
 
     def test_return_to_active_hours_starts_new_cycle(self):
         self.scheduler.configure(replace(ReminderOptions(), schedule_enabled=True), 0)
@@ -208,6 +290,56 @@ class ReminderSchedulerTests(unittest.TestCase):
         self.scheduler.advance(60, self.wall-3540, self.local)
         self.assertEqual(self.scheduler.muted_until-(self.wall-3540), 3570)
 
+    def test_quit_before_a_wall_clock_correction_preserves_remaining_mute_time(self):
+        for jump in (-3600, 3600):
+            with self.subTest(jump=jump):
+                model = ReminderScheduler(0, self.wall, ReminderOptions())
+                model.mute_until(self.wall+1800)
+                wall = self.wall+jump+1
+                saved = model.snapshot(1, wall)
+                self.assertEqual(saved.mute_until-wall, 1799)
+                self.assertEqual(model.muted_until, self.wall+1800)
+                model.advance(1, wall, self.local)
+                self.assertEqual(saved.mute_until, model.muted_until)
+
+    def test_quit_before_the_wake_tick_matches_paused_and_muted_period_recovery(self):
+        friday = datetime(2026, 12, 25, 17, 55)
+        monday = datetime(2026, 12, 28, 9)
+        options = ReminderOptions(water_minutes=1, schedule_enabled=True, weekdays_only=True)
+        for paused in (False, True):
+            for muted in (False, True):
+                with self.subTest(paused=paused, muted=muted):
+                    model = ReminderScheduler(0, friday.timestamp(), options)
+                    if muted:
+                        model.mute_until(friday.timestamp()+1800)
+                    model.advance(0, friday.timestamp(), friday, paused=paused)
+                    gap = monday.timestamp()-friday.timestamp()
+                    before = model.snapshot(gap, monday.timestamp())
+                    model.advance(gap, monday.timestamp(), monday, paused=paused)
+                    after = model.snapshot(gap, monday.timestamp())
+                    self.assertEqual(before, after)
+                    self.assertIsNone(before.mute_until)
+                    self.assertEqual(before.water_due, None if paused else monday.timestamp()+60)
+
+    def test_restart_in_the_same_second_respects_the_exact_end_of_do_not_disturb(self):
+        noon = datetime(2026, 12, 28, 12)
+        slot = noon.timestamp()
+        options = ReminderOptions(meal_enabled=True, meal_minute=720, work_end_enabled=True, work_end_minute=720)
+        for offset in (-.025, 0, .025):
+            with self.subTest(offset=offset):
+                model = ReminderScheduler(0, slot-10, options)
+                model.mute_until(slot+offset)
+                model.advance(0, slot-10, noon-timedelta(seconds=10))
+                revision = model.revision
+                saved = model.snapshot(10.05, slot+.05)
+                self.assertIsNone(saved.mute_until)
+                self.assertEqual(model.revision, revision)
+                self.assertIsNone(model.snapshot(0, slot-10).meal_calendar)
+                reopened = ReminderScheduler(0, slot+.85, options, saved)
+                due = reopened.advance(0, slot+.85, noon+timedelta(seconds=.85))
+                self.assertEqual(due, ("meal", "work_end") if offset <= 0 else None)
+                self.assertAlmostEqual(reopened.remaining("water", 0), 3599.2, places=5)
+
     def test_restart_after_clock_rollback_keeps_bounded_dnd_remaining(self):
         self.scheduler.mute_until(self.wall+3700)
         snapshot = self.scheduler.snapshot(100, self.wall+100)
@@ -254,9 +386,66 @@ class ReminderSchedulerTests(unittest.TestCase):
         self.assertEqual(restarted.remaining("toilet", 0), 60)
         self.assertIsNone(restarted.advance(1, self.wall+10001, datetime(2026, 10, 24, 9)))
 
+    def test_missing_all_outside_ticks_still_respects_the_active_window(self):
+        friday = datetime(2026, 12, 25)
+        workdays = ReminderOptions(schedule_enabled=True, weekdays_only=True)
+        nights = replace(workdays, start_minute=22*60, end_minute=6*60)
+        cases = (
+            (workdays, friday.replace(hour=17, minute=55), friday+timedelta(days=3, hours=9), True),
+            (workdays, friday.replace(hour=10), friday.replace(hour=15), False),
+            (nights, friday.replace(hour=23), friday+timedelta(days=1, hours=4), False),
+            (nights, friday.replace(hour=23), friday+timedelta(days=3, hours=22), True),
+            (replace(workdays, start_minute=0, end_minute=0),
+             friday.replace(hour=23), friday+timedelta(days=3, hours=7), True),
+            (ReminderOptions(), friday.replace(hour=23), friday+timedelta(days=3, hours=7), False),
+        )
+        for options, start, end, restart in cases:
+            for mode in ("sleep", "paused", "reopen", "wall"):
+                with self.subTest(start=start, end=end, mode=mode):
+                    wall = start.timestamp()
+                    saved = ReminderSnapshot(saved_at=wall, water_due=wall+300, toilet_due=wall+2100)
+                    model = ReminderScheduler(0, wall, options, saved)
+                    model.advance(0, wall, start, paused=mode == "paused")
+                    now = 0 if mode in ("reopen", "wall") else end.timestamp()-wall
+                    if mode == "reopen":
+                        model = ReminderScheduler(0, end.timestamp(), options, model.snapshot(0, wall))
+                    self.assertIsNone(model.advance(now, end.timestamp(), end))
+                    self.assertEqual(model.remaining("water", now), 3600 if restart else 300)
+                    self.assertEqual(model.remaining("toilet", now), 5400 if restart else 2100)
+                    model.advance(now+1, end.timestamp()+1, end+timedelta(seconds=1))
+                    self.assertEqual(model.remaining("water", now+1), 3599 if restart else 299)
+
     def test_pause_across_outside_hours_also_restarts_the_cycle(self):
         self.scheduler.configure(ReminderOptions(water_minutes=1, schedule_enabled=True), 0)
         self.scheduler.advance(10, self.wall+10, datetime(2026, 10, 23, 17, 59), paused=True)
         self.scheduler.advance(20, self.wall+20, datetime(2026, 10, 23, 20), paused=True)
         self.scheduler.advance(30, self.wall+30, datetime(2026, 10, 24, 9))
         self.assertEqual(self.scheduler.remaining("water", 30), 60)
+
+    def test_saving_before_the_first_wake_tick_matches_interval_recovery_without_issuing_prompts(self):
+        day = datetime(2026, 12, 25)
+        normal = ReminderOptions(schedule_enabled=True, weekdays_only=True, meal_enabled=True, meal_minute=540)
+        night = replace(normal, start_minute=1320, end_minute=360)
+        cases = (
+            (normal, day.replace(hour=17, minute=55), day+timedelta(days=3, hours=9), True),
+            (night, day.replace(hour=23, minute=20), day+timedelta(days=1, hours=3), False),
+            (ReminderOptions(), day.replace(hour=17), day+timedelta(days=1, hours=12), False),
+        )
+        for options, start, end, fresh in cases:
+            for monotonic_runs in (True, False):
+                with self.subTest(start=start, end=end, monotonic_runs=monotonic_runs):
+                    wall = start.timestamp()
+                    resume = end.timestamp()
+                    at = resume-wall if monotonic_runs else 0
+                    seed = ReminderSnapshot(saved_at=wall, water_due=wall+300, toilet_due=wall+450, rest_due=wall+600)
+                    model = ReminderScheduler(0, wall, options, seed, rest_enabled=True, rest_minutes=50)
+                    model.advance(0, wall, start)
+                    original_meal = model.snapshot(0, wall).meal_calendar
+                    before = model.last_tick, model.last_wall, model.last_local, model.revision, model.offer_token
+                    saved = model.snapshot(at, resume)
+                    self.assertEqual(before, (model.last_tick, model.last_wall, model.last_local,
+                                              model.revision, model.offer_token))
+                    self.assertEqual(saved.meal_calendar, original_meal)
+                    restarted = ReminderScheduler(0, resume+1, options, saved, rest_enabled=True, rest_minutes=50)
+                    remaining = tuple(restarted.remaining(k, 0) for k in ("water", "toilet", "rest"))
+                    self.assertEqual(remaining, (3599, 5399, 2999) if fresh else (299, 449, 599))

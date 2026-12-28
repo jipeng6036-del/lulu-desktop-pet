@@ -9,8 +9,12 @@ from types import SimpleNamespace
 import sys
 import time
 import tkinter as tk
+import traceback
 
-from benchmark_lulu import memory_mib
+if __package__:
+    from .benchmark_lulu import memory_mib
+else:
+    from benchmark_lulu import memory_mib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -31,6 +35,21 @@ def episode_due_for_evaluation(action, game_active, seconds):
     return seconds >= 20 and ((action == Action.NONE and not game_active) or seconds >= 35)
 
 
+def accept_visible_gift(pet):
+    """Exercise the main sprite's exposed-fruit hit area, just like a click."""
+    game = pet.fetch_game
+    if (not game or game.mode != "gift" or game.phase != GroundPhase.WAIT or not pet.gift_region):
+        return False
+    left, top, width, height = pet.gift_region
+    x, y = left + width//2, top + height//2
+    if not pet._gift_at(x, y):
+        return False
+    event = SimpleNamespace(x_root=pet.label.winfo_rootx()+x, y_root=pet.label.winfo_rooty()+y)
+    claimed = pet._on_press(event) == "break"
+    pet._on_release(event)
+    return claimed and game.success and game.phase == GroundPhase.BACK
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
@@ -44,7 +63,7 @@ def main():
     root.withdraw()
     root.attributes("-alpha", 0)
     errors = []
-    root.report_callback_exception = lambda *error: errors.append(str(error))
+    root.report_callback_exception = lambda *error: errors.append("".join(traceback.format_exception(*error)))
     pet = PetWindow(root, ROOT / "assets/lulu", settings_path=folder / "settings.json")
     root.attributes("-alpha", 0)
     set_noactivate(root)
@@ -62,9 +81,9 @@ def main():
     def begin_game(*args, **kwargs):
         original_begin(*args, **kwargs)
         toy = pet.toy_window
-        if not getattr(toy, "soak_wrapped", False):
+        if toy is not None and not getattr(toy, "soak_wrapped", False):
             original_show = toy.show
-            toy.show = lambda position, angle=0, opacity=1: original_show(position, angle, 0)
+            toy.show = lambda position, angle=0, opacity=1, **kw: original_show(position, angle, 0, **kw)
             set_noactivate(toy.window)
             toy.soak_wrapped = True
 
@@ -127,9 +146,8 @@ def main():
                 elif name == "cup_interrupt" and age >= 2:
                     pet._pat_from_menu()
                     current["responded"] = True
-                elif name == "gift_reply" and pet.fetch_game and pet.fetch_game.phase == GroundPhase.WAIT:
-                    pet._grab_toy(pet.fetch_game.ball_position)
-                    current["responded"] = True
+                elif name == "gift_reply":
+                    current["responded"] = accept_visible_gift(pet)
                 elif name == 'work_cycle' and age >= 6:
                     pet.work_var.set(False)
                     pet._toggle_work()

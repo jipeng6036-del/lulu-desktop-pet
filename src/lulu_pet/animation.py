@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from math import cos, exp, pi, sin
+from math import asin, ceil, cos, exp, pi, sin
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from collections import OrderedDict
+import re
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
@@ -25,9 +27,32 @@ from lulu_pet.gesture_exit import (
 from lulu_pet.dance import DanceExit, SETTLE_CLIP, SETTLE_FRAMES, release_frame as dance_release_frame, settle_slot
 
 
+BREATH_X = .0042
+BREATH_Y = .0074
+IDLE_SCALE_STEP = .0004
 IDLE_PERFORMANCE_NAMES = frozenset(action.value for action in IDLE_PERFORMANCES)
 BRUSH_POSE_CLIPS = frozenset({"pet-enter", "pet-loop", "brush", "brush-exit"})
 CUP_LIFT_CLIPS = frozenset({"rest-cup-enter", "story-cup-steady", "rest-cup-hold", "rest-cup-close"})
+HEAD_RED = [0]*23 + [255]*233
+HEAD_GOLD = [0]*36 + [255]*220
+HEAD_RUN = re.compile(rb"[\x40-\xff]+")  # Mask values >= 64.
+
+
+@lru_cache(maxsize=128)
+def _breath_span(sx, sy):
+    # The two scales follow the same cosine. Intersect their rounding
+    # intervals and account for the longer dwell near each turning point.
+    radius = IDLE_SCALE_STEP / 2
+    low = max(-1., (sx-1-radius)/BREATH_X, (sy-1-radius)/BREATH_Y)
+    high = min(1., (sx-1+radius)/BREATH_X, (sy-1+radius)/BREATH_Y)
+    return asin(high) - asin(low) if low < high else 0.
+
+
+def breath_span(token):
+    """Angular span of an idle pose, or a lower priority for unrelated art."""
+    if token[:2] != ("idle-render", ("idle", 0)):
+        return -1.
+    return _breath_span(token[2], token[3])
 
 
 def idle_arc(age: float, start: float, rise: float, hold: float, fall: float) -> float:
@@ -59,38 +84,39 @@ class CupLift:
 def head_landmark(image: Image.Image) -> tuple[float, float, float, float]:
     small = image.resize((96, 104), Image.Resampling.BILINEAR)
     r, g, b, alpha = small.split()
-    mask = ImageChops.multiply(ImageChops.subtract(r, g).point(lambda p: 255 if p > 22 else 0),
-                               ImageChops.subtract(g, b).point(lambda p: 255 if p > 35 else 0))
+    mask = ImageChops.multiply(ImageChops.subtract(r, g).point(HEAD_RED),
+                               ImageChops.subtract(g, b).point(HEAD_GOLD))
     mask = ImageChops.multiply(mask, alpha).crop((0, 15, 96, 66))
-    pixels = bytearray(mask.tobytes())
-    best = (0, (30, 10, 66, 50))
-    for seed, value in enumerate(pixels):
-        if value < 64:
-            continue
-        pixels[seed] = 0
-        stack, count = [seed], 0
-        left, top, right, bottom = 96, 51, 0, 0
-        while stack:
-            current = stack.pop()
-            x, y = current % 96, current // 96
-            count += 1
-            left, top, right, bottom = min(left, x), min(top, y), max(right, x + 1), max(bottom, y + 1)
-            neighbors = []
-            if x:
-                neighbors.append(current - 1)
-            if x < 95:
-                neighbors.append(current + 1)
-            if y:
-                neighbors.append(current - 96)
-            if y < 50:
-                neighbors.append(current + 96)
-            for neighbor in neighbors:
-                if pixels[neighbor] >= 64:
-                    pixels[neighbor] = 0
-                    stack.append(neighbor)
-        if count > best[0]:
-            best = count, (left, top, right, bottom)
-    left, top, right, bottom = best[1]
+    # Flood-fill horizontal runs. Adjacent rows must share a column, so
+    # diagonal contacts stay separate. Scan order breaks equal-area ties.
+    pixels = mask.tobytes()
+    width, height = mask.size
+    rows = [[match.span() for match in HEAD_RUN.finditer(pixels[i:i+width])]
+            for i in range(0, len(pixels), width)]
+    best_area, best = 0, (30, 10, 66, 50)
+    for y, row in enumerate(rows):
+        while row:
+            pending = [(y, *row.pop(0))]
+            area = 0
+            left, top, right, bottom = width, height, 0, 0
+            while pending:
+                j, start, stop = pending.pop()
+                area += stop-start
+                left, right = min(left, start), max(right, stop)
+                top, bottom = min(top, j), max(bottom, j+1)
+                for neighbour in (j-1, j+1):
+                    if not 0 <= neighbour < height:
+                        continue
+                    spans = rows[neighbour]
+                    for span in spans.copy():
+                        if span[0] >= stop:
+                            break
+                        if span[1] > start:
+                            spans.remove(span)
+                            pending.append((neighbour, *span))
+            if area > best_area:
+                best_area, best = area, (left, top, right, bottom)
+    left, top, right, bottom = best
     return left + right, top + bottom + 30, (right - left) * 2, (bottom - top) * 2
 
 
@@ -123,6 +149,26 @@ def warp_head(image: Image.Image, source: tuple, destination: tuple, floor: floa
                                                resample=Image.Resampling.BICUBIC)
         result.paste(head.convert("RGBA"), (0, 0))
     return result
+
+
+def transform_pose(image: Image.Image, size: tuple[int, int], matrix: tuple) -> Image.Image:
+    """Omit empty trailing bands without moving the bicubic sampling origin."""
+    a, b, c, d, e, f = matrix
+    bounds = image.getbbox() if image.mode == "RGBA" and not b and not d and a > 0 and e > 0 else None
+    if bounds:
+        # Include the two-pixel sampling radius in source coordinates. Keep
+        # the full input and original matrix so rounding at edges is identical.
+        width = min(size[0], ceil((bounds[2]+2-c)/a))
+        height = min(size[1], ceil((bounds[3]+2-f)/e))
+        if width > 0 and height > 0 and width*height < .9*size[0]*size[1]:
+            region = image.convert("RGBa").transform(
+                (width, height), Image.Transform.AFFINE, matrix, resample=Image.Resampling.BICUBIC)
+            result = Image.new("RGBA", size)
+            result.paste(region.convert("RGBA"))
+            result.info = image.info.copy()
+            return result
+    return image.convert("RGBa").transform(
+        size, Image.Transform.AFFINE, matrix, resample=Image.Resampling.BICUBIC).convert("RGBA")
 
 
 def apply_foot_mesh(rendered: Image.Image, mesh: list) -> None:
@@ -382,6 +428,19 @@ class SpriteAnimator:
                 self.gesture_exit.first_raw = (self.raw_dense and previous_image is not None
                                                and previous_image.info.get("lulu_frame") == self.dense_token)
         return self.gesture_exit.end if self.gesture_exit else None
+
+    def discard_cancelled_pose(self, now):
+        """A paused window cannot play the outgoing game's or brush's exit."""
+        self.exit_segments.clear()
+        self.exit_endpoint_at = None
+        self.exit_finishes_at = now
+        self.gesture_exit = self.happy_return = self.dance_exit = None
+        self.last_action = "none"
+        self.dense_token = self.live_film_token = self.recovery_token = None
+        self.last_dense_pose = self.mixed = self.previous = None
+        self.target = self.current_landmark = self.previous_landmark = None
+        self.mood_join = self.expression_join = None
+        self.brush_exit_from = self.brush_resume_from = None
 
     def finish_ground(self, now):
         token = self.dense_token
@@ -1244,7 +1303,7 @@ class SpriteAnimator:
                doze_period: float | None = 45, touch_pose: LiveTouchPose | None = None,
                eyes: tuple[float, float] | None = None, ambient: AmbientPose | None = None,
                allow_happy_return: bool = False, reduced: bool = False,
-               prop_position: tuple[float, float] | None = None) -> Image.Image:
+               prop_position: tuple[float, float] | None = None, single_pose_idle: bool = False) -> Image.Image:
         ambient = ambient if action in {"none", "expression-waiting", "fetch_run", "recovery-carry"} and not still else None
         dt = max(0.0, min(0.1, now - self.last_time))
         if now < self.last_time:
@@ -1572,8 +1631,8 @@ class SpriteAnimator:
         breathe = sin(t * 2 * pi / (4.0 if action == "sleep" else 2.8))
         sx, sy, dx, dy, angle = 1.0 + breathe * 0.003, 1.0 + breathe * 0.006, 0.0, 0.0, 0.0
         if ambient is not None:
-            sx = 1.0 + ambient.breath * 0.0042
-            sy = 1.0 + ambient.breath * 0.0074
+            sx = 1.0 + ambient.breath * BREATH_X
+            sy = 1.0 + ambient.breath * BREATH_Y
         if action in {"pet", "release"} and touch_pose is None:
             angle = sin(t * 3.6) * 0.012
             dx = sin(t * 3.6) * 0.8
@@ -1624,13 +1683,17 @@ class SpriteAnimator:
         if planted:
             dx, angle = 0.0, 0.0
         idle_key = None
-        if (gait_image is None and action == "none" and dense is None and prop is None and eyes is None and stationary
+        if (gait_image is None and action == "none" and dense is None and prop is None and eyes is None
+                and touch_pose is None and stationary
                 and (ambient is None or not ambient.eyelid and not ambient.scan and ambient.stride < 0.015 and abs(ambient.head_x) + abs(ambient.head_y) < 0.045)
                 and abs(head_offset) < 0.015 and weight >= 1
                 and abs(dx) < 0.005 and abs(dy) < 0.005 and abs(angle) < 0.00001):
             # Sub-tenth-pixel breathing steps retain 30 Hz presentation with bounded reuse.
-            sx, sy = round(sx / 0.0004) * 0.0004, round(sy / 0.0004) * 0.0004
-            idle_key = ("idle-render", key, sx, sy)
+            sx = round(sx / IDLE_SCALE_STEP) * IDLE_SCALE_STEP
+            sy = round(sy / IDLE_SCALE_STEP) * IDLE_SCALE_STEP
+            # The same breathing pose can be requested on either side of
+            # 100% after a resize or a move to a different DPI monitor.
+            idle_key = ("idle-render", key, sx, sy, self.use_detail)
             cached = self.idle_cache.get(idle_key)
             if cached is not None:
                 self.idle_cache.move_to_end(idle_key)
@@ -1724,10 +1787,7 @@ class SpriteAnimator:
             else:
                 x, y = prop_position or (96, 126)
                 base.alpha_composite(piece, (round(x - piece.width / 2), round(y - piece.height / 2)))
-        rendered = base.convert("RGBa").transform(
-            target.size, Image.Transform.AFFINE, (a, b, c, d, e, f),
-            resample=Image.Resampling.BICUBIC,
-        ).convert("RGBA")
+        rendered = transform_pose(base, target.size, (a, b, c, d, e, f))
         if gait_image is None and ambient is not None and ambient.stride >= 0.015:
             # Each step has a supported foot and a swinging foot. The mesh
             # reaches neither the pouch nor the other leg's inner seam.
@@ -1783,11 +1843,12 @@ class SpriteAnimator:
         if self.dense_token is not None:
             self.last_dense_pose = rendered
         if detail is not None:
-            rendered.info["daily_detail"] = detail.convert("RGBa").transform(
-                detail.size, Image.Transform.AFFINE, (a, b, 2*c, d, e, 2*f),
-                resample=Image.Resampling.BICUBIC).convert("RGBA")
+            rendered.info["daily_detail"] = transform_pose(detail, detail.size, (a, b, 2*c, d, e, 2*f))
         if idle_key is not None:
             rendered.info["lulu_render"] = idle_key
+            if single_pose_idle and len(self.idle_cache) >= 48:
+                victim = min(self.idle_cache, key=lambda k: breath_span(k) if k[-1] == self.use_detail else -1.)
+                del self.idle_cache[victim]
             self.idle_cache[idle_key] = rendered
             while len(self.idle_cache) > 48:
                 self.idle_cache.popitem(last=False)

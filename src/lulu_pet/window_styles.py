@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import tkinter as tk
+from tkinter import ttk
 
 from lulu_pet.movement import Point
 
@@ -19,6 +20,39 @@ LOGGER = logging.getLogger(__name__)
 MACOS = sys.platform == "darwin"
 CONTEXT_BUTTON = "<Button-2>" if MACOS and tk.TkVersion < 9 else "<Button-3>"
 UI_FONT = "PingFang SC" if MACOS else "Microsoft YaHei UI"
+
+
+def bind_form_repeats(window):
+    """Stop a held arrow or track when its control can no longer receive mouse-up."""
+    # Tk's repeat timer belongs to the interpreter. Destroying the widget
+    # alone can leave it firing against a hidden field or a dead window.
+    if not window.tk.call("info", "commands", "::ttk::CancelRepeat"):
+        return
+    held = None
+
+    def press(event):
+        nonlocal held
+        # The middle button jumps on a trough but repeats on a scrollbar arrow.
+        if isinstance(event.widget, ttk.Scrollbar) or (
+                event.num == 1 and isinstance(event.widget, (ttk.Spinbox, ttk.Scale))):
+            held = event.widget, event.num
+
+    def release(event):
+        nonlocal held
+        if held and event.num == held[1]:
+            held = None
+
+    def interrupt(event):
+        nonlocal held
+        if held and event.widget in (held[0], window):
+            held = None
+            window.tk.call("::ttk::CancelRepeat")
+
+    for button in (1, 2):
+        window.bind(f"<ButtonPress-{button}>", press, add="+")
+        window.bind(f"<ButtonRelease-{button}>", release, add="+")
+    for event in ("<Unmap>", "<FocusOut>", "<Destroy>"):
+        window.bind(event, interrupt, add="+")
 
 
 def overlay_background(window, color):
@@ -57,6 +91,83 @@ def bind_context_menu(widget, callback):
         widget.bind("<Control-Button-1>", context)
 
 
+def bind_escape(root, window, callback):
+    """Use one Escape press for one action, even if it closes the focused window."""
+    def down():
+        return _mouse_api().GetKeyState(0x1B) < 0
+
+    def press(event):
+        if not getattr(root, "_lulu_escape_held", False):
+            root._lulu_escape_held = True
+            # Tk and some accessibility clients can send a complete gesture
+            # without changing the Windows input queue. Only infer a release
+            # from a transition if the queue actually saw the key go down.
+            root._lulu_escape_native = os.name == "nt" and down()
+            arm_watch()
+            callback(event)
+        return "break"
+
+    def release(_event):
+        job = getattr(root, "_lulu_escape_job", None)
+        if job is not None:
+            root.after_cancel(job)
+            root._lulu_escape_job = None
+        root._lulu_escape_held = False
+        root._lulu_escape_native = False
+        root._lulu_escape_away = False
+
+    def check_release(_event=None):
+        if getattr(root, "_lulu_escape_held", False) and not down():
+            release(None)
+
+    def arm_watch():
+        # An inactive thread's key state may be stale until focus returns.
+        if getattr(root, "_lulu_escape_native", False) and getattr(root, "_lulu_escape_job", None) is None:
+            focused = root.tk.call("focus")
+            if focused and root.tk.call("winfo", "viewable", focused):
+                root._lulu_escape_job = root.after(25, watch_release)
+
+    def watch_release():
+        # Key-up can target an already destroyed control. The newly focused
+        # widget may stay focused all the way through the next press.
+        root._lulu_escape_job = None
+        check_release()
+        arm_watch()
+
+    def focus_out(event):
+        # The key-up can go to another application after Alt+Tab. Do not
+        # rearm while focus is moving between Lulu's own controls.
+        # Returning to an ancestor widget can generate only FocusOut.
+        if getattr(root, "_lulu_escape_native", False):
+            check_release()
+        if (event.widget is window and getattr(root, "_lulu_escape_held", False)
+                and window.winfo_viewable() and not root.tk.call("focus")):
+            if os.name == "nt":
+                root._lulu_escape_away = True
+            else:
+                release(event)
+
+    def focus_in(event):
+        if (getattr(root, "_lulu_escape_native", False)
+                or event.widget is window and getattr(root, "_lulu_escape_away", False)):
+            root._lulu_escape_away = False
+            check_release()
+            arm_watch()
+
+    window.bind("<Escape>", press)
+    window.bind("<KeyRelease-Escape>", release)
+    window.bind("<FocusOut>", focus_out, add="+")
+    if os.name == "nt":
+        # A queued release may have been addressed to a destroyed control.
+        # Check this input queue on opening or returning, not on a transient
+        # loss of focus between two windows in the same application.
+        if window is not root:
+            check_release()
+        else:
+            window.bind("<Destroy>", lambda event: release(event) if event.widget is root else None, add="+")
+        window.bind("<FocusIn>", focus_in, add="+")
+
+
 def forward_overlay_close(window, root):
     """Route native close requests for a borderless child to the app."""
     close = root.protocol("WM_DELETE_WINDOW")
@@ -79,6 +190,8 @@ def _mouse_api():
     user.GetCursorPos.restype = wintypes.BOOL
     user.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user.GetAsyncKeyState.restype = ctypes.c_short
+    user.GetKeyState.argtypes = [ctypes.c_int]
+    user.GetKeyState.restype = ctypes.c_short
     user.GetSystemMetrics.argtypes = [ctypes.c_int]
     user.GetSystemMetrics.restype = ctypes.c_int
     user.GetForegroundWindow.argtypes = []
@@ -121,6 +234,66 @@ def native_mouse_state() -> NativeMouseState | None:
                             foreground or 0, user.GetCapture())
 
 
+def capture_flags(widget):
+    """Report current ownership, independent of what was recorded at press time."""
+    return {"grabbed": widget.grab_current() is widget,
+            "native_capture": os.name == "nt" and _mouse_api().GetCapture() == widget.winfo_id()}
+
+
+def predates_press(event, pressed_at):
+    """Compare Tk mouse times across the Win32 millisecond counter wrap."""
+    timestamp = getattr(event, "time", None)
+    return (isinstance(pressed_at, int) and isinstance(timestamp, int)
+            and bool((timestamp-pressed_at) & 0x80000000))
+
+
+@dataclass
+class PointerPress:
+    """Track one Tk press. Only follow capture that Windows gave this widget."""
+
+    timestamp: int | None = None
+    capture: int | None = None
+    up_since: float | None = None
+    outcome: str | None = None
+    owner: int | None = None
+
+    @classmethod
+    def start(cls, widget, event):
+        timestamp = getattr(event, "time", None)
+        press = cls(timestamp if isinstance(timestamp, int) else None)
+        if os.name == "nt" and press.timestamp is not None:
+            press.owner = widget.winfo_id()
+            state = native_mouse_state()
+            if state and state.primary_down and state.capture == press.owner:
+                press.capture = state.capture
+        return press
+
+    def predates_press(self, event):
+        return predates_press(event, self.timestamp)
+
+    def lost(self, now, *, releasing=False):
+        if self.owner is None:
+            return False
+        state = native_mouse_state()
+        if state is None:
+            self.up_since = None
+            return self.capture is not None
+        if state.primary_down:
+            self.up_since = None
+            # The first sample can be missing. Upgrade the fallback only if
+            # Windows subsequently reports this exact widget holding the press.
+            if state.capture == self.owner:
+                self.capture = state.capture
+            return self.capture is not None and state.capture != self.capture
+        if releasing:
+            return False
+        # A lost up can leave a tap latched even before any drag or grab.
+        # Require sustained button-up and give queued Tk releases priority.
+        if self.up_since is None:
+            self.up_since = now
+        return now - self.up_since >= .05
+
+
 def _native(root, *, flush=True):
     if os.name != "nt":
         raise OSError("Click-through requires Windows")
@@ -145,6 +318,25 @@ def _native(root, *, flush=True):
 def extended_style(root):
     _, handle, getter, _ = _native(root)
     return getter(handle, -20)
+
+
+def focus_on_click(widget):
+    """Return keys to a clicked pet without activating a background window."""
+    widget.focus_set()
+    if os.name != "nt" or widget.tk.call("focus"):
+        return
+    # Tk only remembers the next focus target when the Windows input queue
+    # has no focus. Supply it for the already-active window only.
+    root = widget.winfo_toplevel()
+    try:
+        user, handle, _, _ = _native(root, flush=False)
+    except OSError:
+        return
+    user.GetActiveWindow.argtypes, user.GetActiveWindow.restype = [], wintypes.HWND
+    user.GetFocus.argtypes, user.GetFocus.restype = [], wintypes.HWND
+    if user.GetActiveWindow() == handle and not user.GetFocus():
+        user.SetFocus.argtypes, user.SetFocus.restype = [wintypes.HWND], wintypes.HWND
+        user.SetFocus(root.winfo_id())
 
 
 def set_noactivate(root):

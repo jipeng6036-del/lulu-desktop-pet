@@ -2,8 +2,8 @@ from dataclasses import replace
 import unittest
 
 from lulu_pet.companion import (
-    Action, Companion, Gaze, advance, autonomous, begin, feed, follow_gaze,
-    highfive, idle_frame, meet_palm, pose_for, release_head, sleep, stroke_head, touch_head,
+    Action, Companion, Gaze, advance, autonomous, balance_hat, begin, boop, feed, follow_gaze,
+    guard_hat, highfive, idle_frame, meet_palm, play, pose_for, release_head, sleep, stroke_head, touch_head,
 )
 
 
@@ -104,6 +104,18 @@ class CompanionTests(unittest.TestCase):
         state = release_head(state, 1.3)
         self.assertEqual(state.wake_into, Action.FEED)
         self.assertEqual(advance(state, 2.7).action, Action.FEED)
+
+    def test_meal_is_reserved_from_waking_through_the_last_bite(self):
+        waking = feed(sleep(Companion.new(0), 0), 1)
+        eating = advance(waking, 3)
+        self.assertEqual(eating.action, Action.FEED)
+        for phase in (waking, eating):
+            for gesture in (touch_head, boop, highfive, balance_hat, guard_hat):
+                with self.subTest(phase=phase.action, gesture=gesture.__name__):
+                    self.assertIs(gesture(phase, phase.started_at+.1), phase)
+            for action in (Action.DANCE, Action.TICKLE):
+                self.assertIs(play(phase, action, phase.started_at+.1), phase)
+        self.assertFalse(advance(eating, 10).meal_in_progress)
 
     def test_work_release_chooses_one_cuddle_without_changing_default_cuddle(self):
         state = touch_head(Companion.new(0.0), 0.0)

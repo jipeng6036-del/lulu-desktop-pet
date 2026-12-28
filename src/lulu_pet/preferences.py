@@ -65,24 +65,34 @@ def seed_preview_profile(path: Path) -> None:
 
 def load_preferences(path: Path) -> Preferences:
     try:
-        raw = path.read_bytes()
+        _, payload = _read_document(path)
     except FileNotFoundError:
         return Preferences()
     except OSError as error:
         raise PreferencesError(f"Cannot read preferences: {error}") from error
+    return _parse_preferences(payload)
+
+
+def _read_document(path):
+    with path.open("rb") as stream:
+        raw = stream.read(65536 + 1)
     if len(raw) > 65536:
         raise PreferencesError("Preferences exceed 64 KiB")
     try:
         payload = json.loads(raw.decode("utf-8-sig"))
-    except (UnicodeError, ValueError) as error:
+    except (ValueError, RecursionError) as error:
         raise PreferencesError("Preferences must contain valid UTF-8 JSON") from error
     if not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] not in (1, 2, 3):
         raise PreferencesError("Unsupported preferences schema")
+    return raw, payload
+
+
+def _parse_preferences(payload):
     try:
         life_reminders = ReminderOptions.from_dict(payload.get("life_reminders"))
         reminder_state = ReminderSnapshot.from_dict(payload.get("reminder_state"))
         behavior = BehaviorOptions.from_dict(payload.get("behavior"))
-    except ValueError as error:
+    except (ValueError, OverflowError) as error:
         raise PreferencesError(str(error)) from error
     chase = payload.get("chase_enabled", True)
     quiet = payload.get("quiet_mode", False)
@@ -184,12 +194,11 @@ def save_preferences(path: Path, preferences: Preferences) -> None:
                "behavior": asdict(preferences.behavior),
                "bond": asdict(preferences.bond)}
     if path.is_file():
-        original = path.read_bytes()
-        try:
-            original_payload = json.loads(original.decode("utf-8-sig"))
-            legacy_version = original_payload.get("version")
-        except (ValueError, AttributeError):
-            legacy_version = None
+        # Do not replace a truncated or newer profile with the fallback
+        # defaults. Validate the same bytes used for migration backups.
+        original, original_payload = _read_document(path)
+        _parse_preferences(original_payload)
+        legacy_version = original_payload["version"]
         if legacy_version in (1,2) or legacy_version == 3 and "nest_position" not in original_payload:
             try:
                 with path.with_name(path.stem + f".v{legacy_version}-backup.json").open("xb") as backup:

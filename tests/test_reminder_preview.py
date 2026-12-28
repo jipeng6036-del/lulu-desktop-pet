@@ -1,8 +1,10 @@
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
+import gc
 import unittest
 from unittest.mock import patch
+from weakref import ref
 
 import test_desktop_window_v3 as desktop_tests
 import test_life_controller as life_tests
@@ -85,6 +87,42 @@ class ReminderPreviewTests(unittest.TestCase):
         self.assertTrue(view.closed)
         self.assertNotIn(timer, self.root.tk.call("after", "info"))
         self.assertFalse(view.respond("water", "done", 1))
+
+    def test_preview_releases_bound_callbacks_and_art_without_waiting_for_cycle_collection(self):
+        life = self.prepare()
+        interp = self.root.tk
+        def resources():
+            return (len(interp.call("image", "names")), len(interp.call("font", "names")))
+
+        gc.collect()
+        baseline = resources()
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for response in ("close", "done", "timer"):
+                with patch("lulu_pet.life_controller.time.monotonic", return_value=10):
+                    self.assertTrue(life.open_preview())
+                view = life.preview
+                old, prompt = ref(view), ref(view.prompt)
+                if response == "done":
+                    for kind in view.pending:
+                        view.prompt.buttons[kind, "done"].invoke()
+                elif response == "timer":
+                    callback = interp.call("after", "info", view.job)[0]
+                    interp.call(callback)
+                else:
+                    view.close()
+                self.assertTrue(view.closed)
+                self.assertIsNone(life.preview)
+                self.assertFalse(view.prompt.clips.cache)
+                self.assertFalse(view.prompt.clips._page_archives)
+                del view
+                self.assertIsNone(old())
+                self.assertIsNone(prompt())
+                self.assertEqual(resources(), baseline)
+        finally:
+            if enabled:
+                gc.enable()
 
     def test_settings_close_cleans_preview_and_does_not_mark_done(self):
         life = self.prepare()

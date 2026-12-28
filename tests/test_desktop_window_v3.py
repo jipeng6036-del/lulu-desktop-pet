@@ -39,6 +39,74 @@ class DesktopWindowV3Tests(unittest.TestCase):
         return SimpleNamespace(x_root=round(self.window.label.winfo_rootx()+x*self.window.render_scale),
                                y_root=round(self.window.label.winfo_rooty()+y*self.window.render_scale))
 
+    def test_releasing_a_startup_read_lock_does_not_overwrite_the_unloaded_settings(self):
+        from lulu_pet.preferences import PreferencesError
+
+        self.window.close()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"settings.json"
+            original = b'{"version":3,"size_percent":120,"work_mode":true}'
+            path.write_bytes(original)
+            self.root = tk.Tk()
+            self.root.withdraw()
+            with (patch("lulu_pet.pet_window.load_preferences", side_effect=PreferencesError("busy")),
+                  self.assertLogs("lulu_pet.pet_window", level="WARNING")):
+                self.window = PetWindow(self.root, ASSETS, settings_path=path, display_provider=lambda: self.region)
+            w = self.window
+            self.root.update_idletasks()
+            w.life.persist(w._now())
+            w._open_settings()
+            self.root.update_idletasks()
+            self.assertIn("重启", w.settings_window.message.cget("text"))
+            self.assertEqual(path.read_bytes(), original)
+            w.close()
+            self.assertEqual(path.read_bytes(), original)
+            self.root = tk.Tk()
+            self.root.withdraw()
+            self.window = PetWindow(self.root, ASSETS, settings_path=path, display_provider=lambda: self.region)
+            self.root.update_idletasks()
+            self.assertEqual(self.window.size_percent, 120)
+            self.assertTrue(self.window.state.work_mode)
+            self.assertFalse(self.window._preference_write_pending)
+            self.window.close()
+
+    def test_loading_the_animator_does_not_deduct_startup_time_twice(self):
+        from lulu_pet.animation import SpriteAnimator
+        from lulu_pet.life_reminders import ReminderSnapshot
+        from lulu_pet.preferences import Preferences, save_preferences
+
+        self.window.close()
+        wall = 1800000000
+        for loading in (4, 90):
+            with self.subTest(seconds=loading), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/"settings.json"
+                state = ReminderSnapshot(saved_at=wall, water_due=wall+602, rest_due=wall+341, mute_until=wall+1800)
+                save_preferences(path, Preferences(work_mode=True, break_minutes=50, reminder_state=state))
+                elapsed = 0
+
+                def load(*args):
+                    nonlocal elapsed
+                    actor = SpriteAnimator(*args)
+                    elapsed += loading
+                    return actor
+
+                self.root = tk.Tk()
+                self.root.withdraw()
+                with (patch("lulu_pet.pet_window.SpriteAnimator", side_effect=load),
+                      patch("time.time", side_effect=lambda: wall+elapsed)):
+                    self.window = PetWindow(self.root, ASSETS, settings_path=path, display_provider=lambda: self.region,
+                                            clock=lambda: 100+elapsed)
+                    self.root.update_idletasks()
+                    saved = load_preferences(path).reminder_state
+                    self.window.close()
+                self.assertEqual(elapsed, loading)
+                self.assertEqual(saved.saved_at, wall+loading)
+                # A long closed interval freezes the remaining countdown.
+                spent = loading if loading < 60 else 0
+                self.assertEqual(saved.water_due-saved.saved_at, 602-spent)
+                self.assertEqual(saved.rest_due-saved.saved_at, 341-spent)
+                self.assertEqual(saved.mute_until, wall+1800)
+
     def test_all_sizes_keep_proportional_rendering_hit_testing_and_toy(self):
         for attempt, percent in enumerate((60, 100, 140)):
             with self.subTest(percent=percent):

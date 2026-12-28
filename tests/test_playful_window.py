@@ -160,14 +160,16 @@ class PlayfulWindowTests(unittest.TestCase):
         self.assertEqual(self.window.animator.dense_token, invite_token)
         self.assertEqual(self.window.bond.games, 0)
 
-    def test_manual_pet_drag_cancels_game_without_teleporting_home(self):
-        self.start()
+    @patch("lulu_pet.pet_window.time.monotonic", return_value=101.5)
+    def test_manual_pet_drag_cancels_game_without_teleporting_home(self, _clock):
+        game = self.start()
         event = SimpleNamespace(x_root=self.window.label.winfo_rootx() + 112,
                                 y_root=self.window.label.winfo_rooty() + 160)
         self.window._on_press(event)
+        self.assertIs(self.window.fetch_game, game)
+        self.window._on_drag(SimpleNamespace(x_root=event.x_root - 35, y_root=event.y_root - 20))
         self.assertIsNone(self.window.fetch_game)
         self.assertIsNone(self.window.return_target)
-        self.window._on_drag(SimpleNamespace(x_root=event.x_root - 35, y_root=event.y_root - 20))
         self.window._on_release(SimpleNamespace(x_root=event.x_root - 35, y_root=event.y_root - 20))
         self.assertEqual(self.window.bond.games, 0)
 
@@ -183,6 +185,7 @@ class PlayfulWindowTests(unittest.TestCase):
             save_preferences(path, Preferences(bond=Bond(games=9)))
             second_root = tk.Tk()
             second_root.withdraw()
+            second_root.update_idletasks()
             other = PetWindow(second_root, ASSETS, path)
             try:
                 self.assertEqual(other.companion.action, Action.GREET)

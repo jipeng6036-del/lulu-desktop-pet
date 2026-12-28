@@ -62,7 +62,7 @@ class DesktopRegion:
 
     @property
     def signature(self) -> tuple:
-        return tuple((d.id,d.work,d.panel,d.scale) for d in self.displays)
+        return tuple((d.id,d.work,d.panel,d.scale,d.primary) for d in self.displays)
 
     def display(self, identifier: str | None) -> Display:
         return next((d for d in self.displays if d.id == identifier), self.primary)

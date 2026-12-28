@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
+import time
 import unittest
 from unittest.mock import patch
 
@@ -17,6 +18,8 @@ class LifeControllerTests(unittest.TestCase):
 
     def prepare(self):
         self.wall = 1800000000
+        # Button callbacks sample the wall clock between controlled ticks.
+        self.enterContext(patch("time.time", side_effect=lambda: self.wall + time.monotonic()))
         if getattr(self.window, "life", None):
             self.window.life.close()
         self.window.preferences = replace(self.window.preferences, life_reminders=ReminderOptions(water_minutes=1, toilet_minutes=1))
@@ -35,6 +38,73 @@ class LifeControllerTests(unittest.TestCase):
         self.tick(60)
         self.tick(62)
         return life
+
+    def late_offer(self, minute, *, water=False, late=0):
+        life = self.prepare()
+        start = datetime(2026, 12, 28, 23, minute)-timedelta(minutes=1)
+        self.wall = start.timestamp()
+        life.model.last_wall = self.wall
+        life.model.configure(ReminderOptions(water_enabled=water, water_minutes=1, toilet_enabled=False,
+                                             meal_enabled=True, meal_minute=23*60+minute, standard_window=True), 0)
+        for t in (0, 30, 59, 60+late, 62+late):
+            life.tick(t, self.wall+t, start+timedelta(seconds=t))
+            self.root.update()
+        self.assertTrue(life.prompt.visible)
+        return life
+
+    def test_midnight_filters_calendar_choices_while_a_tray_snooze_still_defers_water(self):
+        life = self.late_offer(58, water=True)
+        prompt = life.prompt
+        self.assertNotIn("meal", prompt.snooze_buttons)
+        self.assertIn("water", prompt.snooze_buttons)
+        with patch("time.monotonic", return_value=62.2):
+            self.assertTrue(life.respond_all("later"))
+        self.assertEqual(life.model.next_due("water"), 662.2)
+        self.assertTrue(prompt.visible)
+        self.assertEqual(life.model.pending, ("meal",))
+        self.assertIn(("meal", "skip"), prompt.buttons)
+
+    def test_no_op_unmute_during_clock_rollback_leaves_the_other_row_actionable(self):
+        life = self.offer()
+        with patch("time.monotonic", return_value=62.1):
+            self.assertTrue(life.respond("toilet", "done", life.model.offer_token))
+        with patch("time.monotonic", return_value=62.2), patch("time.time", return_value=self.wall+62.2-3600):
+            life.set_mute(None)
+            self.assertEqual(life.model.pending, ("water",))
+            self.assertTrue(life.respond_all("later"))
+            self.assertEqual(life.model.remaining("water", 62.2), 600)
+            self.assertTrue(life.away)
+
+    def test_dismissing_at_midnight_does_not_redraw_the_remaining_interval_row(self):
+        life = self.late_offer(59, water=True, late=55)
+        self.assertEqual(life.model.pending, ("water", "meal"))
+        with patch("time.monotonic", return_value=120.05), patch.object(life.prompt, "show") as show:
+            life.prompt.dismiss()
+        show.assert_not_called()
+        self.assertFalse(life.prompt.visible)
+        self.assertFalse(life.model.pending)
+        self.assertEqual(life.model.snapshot(120.05, self.wall+120.05).meal_calendar.state, "shown")
+
+    def test_a_two_second_clock_correction_cannot_snooze_a_meal_into_tomorrow(self):
+        life = self.late_offer(54, late=56)
+        self.assertIn(("meal", "later5"), life.prompt.buttons)
+        with patch("time.monotonic", return_value=118.1), patch("time.time", return_value=self.wall+120.1):
+            self.assertFalse(life.respond("meal", "later5", life.model.offer_token))
+            self.assertEqual(life.model.pending, ("meal",))
+            self.assertNotIn(("meal", "later5"), life.prompt.buttons)
+            self.assertTrue(life.respond("meal", "done", life.model.offer_token))
+
+    def test_a_snooze_that_just_expired_never_records_skip_on_the_users_behalf(self):
+        life = self.late_offer(54, late=55)
+        prompt = life.prompt
+        self.assertIn(("meal", "later5"), prompt.buttons)
+        token = life.model.offer_token
+        with patch("time.monotonic", return_value=120.01):
+            self.assertFalse(life.respond("meal", "later5", token))
+            self.assertEqual(life.model.pending, ("meal",))
+            self.assertNotIn("meal", prompt.snooze_buttons)
+            self.assertTrue(life.respond("meal", "done", token))
+        self.assertEqual(life.model.snapshot(121, self.wall+121).meal_calendar.state, "done")
 
     def test_one_combined_window_and_independent_buttons(self):
         life = self.offer()
@@ -61,6 +131,121 @@ class LifeControllerTests(unittest.TestCase):
         self.assertEqual(self.window.bond, before)
         self.assertEqual(life.model.next_due("water"), 123)
         self.assertEqual(life.model.next_due("toilet"), 123)
+
+    def test_closing_a_combined_reminder_does_not_redraw_or_reopen_its_remaining_rows(self):
+        life = self.offer()
+        with (patch("time.monotonic", return_value=63),
+              patch.object(life.prompt, "show", side_effect=OSError("lost screen")) as show,
+              patch.object(self.window, "_persist_preferences") as save):
+            life.prompt.dismiss()
+        show.assert_not_called()
+        save.assert_called_once()
+        self.assertEqual(life.model.pending, ())
+        self.assertEqual(life.model.next_due("water"), 123)
+        self.assertEqual(life.model.next_due("toilet"), 123)
+        self.tick(66)
+        self.assertFalse(life.prompt.visible)
+        self.assertFalse(life.away)
+
+    def noon_offer(self, *, expiry=False, movement=False):
+        life = self.prepare()
+        life.model.configure(replace(life.model.options, schedule_enabled=not expiry, end_minute=720,
+                                     meal_enabled=True, meal_minute=720,
+                                     move_enabled=movement, move_minutes=1), 0)
+        self.origin = datetime(2026, 11, 30, 11, 58, 43 if expiry else 50)
+        for at in (30, 60, 62):
+            self.local_tick(at)
+        self.assertTrue(life.prompt.visible)
+        self.assertIn("toilet", life.model.pending)
+        return life
+
+    def local_tick(self, now):
+        with patch("time.monotonic", return_value=now):
+            self.window.life.tick(now, self.wall+now, self.origin+timedelta(seconds=now))
+        self.root.update_idletasks()
+
+    def test_interval_end_and_meal_at_noon_honor_an_already_confirmed_departure(self):
+        life = self.noon_offer()
+        old_token = life.model.offer_token
+        with patch("time.monotonic", return_value=63):
+            life.prompt.buttons["toilet", "done"].invoke()
+        self.assertEqual(life.model.pending, ("water",))
+        self.local_tick(70)
+        self.assertTrue(life.away)
+        self.assertFalse(life.prompt.visible)
+        self.assertFalse(life.offering)
+        self.assertNotEqual(self.window.companion.action, Action.WATER_OFFER)
+        self.local_tick(70.1)
+        self.assertEqual(life.model.pending, ())
+        self.assertEqual(life.model.offer_token, old_token)
+        self.assertEqual(life.model.snapshot(70.1, self.wall+70.1).meal_calendar.state, "skipped")
+
+    def test_old_offer_expiry_and_meal_do_not_discard_a_requested_movement_break(self):
+        from lulu_pet.rest_session import RestPhase
+
+        life = self.noon_offer(expiry=True, movement=True)
+        with patch("time.monotonic", return_value=63):
+            life.prompt.buttons["move", "done"].invoke()
+        self.assertEqual(life.model.expires_at, 77)
+        self.local_tick(77)
+        self.assertEqual(self.window.rest_session.phase, RestPhase.RESTING)
+        self.assertFalse(self.window.rest_session.work_break)
+        self.assertFalse(life.prompt.visible)
+        self.local_tick(78)
+        meal = life.model.snapshot(78, self.wall+78).meal_calendar
+        self.assertEqual(meal.state, "deferred")
+        self.assertEqual(meal.deadline, self.wall+77+life.model.presentation_grace_seconds)
+
+    def test_calendar_waits_for_the_previous_cup_reply_and_preserves_its_original_deadline(self):
+        life = self.noon_offer()
+        token = life.model.offer_token
+        with patch("time.monotonic", return_value=63):
+            life.prompt.buttons["water", "done"].invoke()
+        self.local_tick(70)
+        self.assertEqual(self.window.companion.action, Action.WATER_THANKS)
+        self.assertFalse(life.prompt.visible)
+        self.local_tick(71)
+        meal = life.model.snapshot(71, self.wall+71).meal_calendar
+        self.assertEqual(meal.state, "deferred")
+        self.assertEqual(meal.deadline, self.wall+70+life.model.presentation_grace_seconds)
+        self.window.companion = Companion.new(75)
+        self.local_tick(75)
+        self.assertEqual(life.model.pending, ("meal",))
+        self.assertTrue(life.prompt.visible)
+        self.assertEqual(life.model.offer_token, token+1)
+        self.assertEqual(life.model.presented_at, 75)
+        self.assertFalse(life.respond("meal", "done", token))
+
+    def test_ending_an_inactive_mute_preserves_the_remaining_row_and_confirmed_departure(self):
+        life = self.offer()
+        token = life.model.offer_token
+        with patch("time.monotonic", return_value=63), patch("time.time", return_value=self.wall+63):
+            life.respond("toilet", "done", token)
+            life.set_mute(None)
+            self.assertTrue(life.prompt.visible)
+            self.assertTrue(life.offering)
+            self.assertEqual(life.model.pending, ("water",))
+            self.assertTrue(life.respond("water", "skip", token))
+        self.assertTrue(life.away)
+
+    def test_finishing_an_offer_keeps_pause_state_and_the_frozen_clock_together(self):
+        life = self.offer()
+        w = self.window
+        with patch("time.monotonic", return_value=63), patch("time.time", return_value=self.wall+63):
+            w.paused_var.set(True)
+            w._toggle_paused()
+        self.assertTrue(w.state.paused)
+        self.assertEqual(w.paused_at, 63)
+        self.assertTrue(w.paused_var.get())
+        self.assertFalse(life.prompt.visible)
+        remaining = life.model.remaining("water", 63)
+        self.tick(98)
+        self.assertEqual(life.model.remaining("water", 98), remaining)
+        with patch("time.monotonic", return_value=99), patch("time.time", return_value=self.wall+99):
+            w.paused_var.set(False)
+            w._toggle_paused()
+        self.assertFalse(w.state.paused)
+        self.assertIsNone(w.paused_at)
 
     def test_manual_touch_cancels_offer_without_resetting_upcoming_cycles(self):
         life = self.offer()
@@ -186,7 +371,7 @@ class LifeControllerTests(unittest.TestCase):
         self.assertEqual(self.window.rest_session.phase, RestPhase.RESTING)
         self.assertAlmostEqual(life.model.next_due("water"), 662.2)
 
-    def test_move_done_does_not_replace_work_rest_snooze(self):
+    def movement_with_snoozed_rest(self, *, reverse=False):
         from lulu_pet.rest_session import RestPhase
         from lulu_pet.work_buddy import WorkBuddy
 
@@ -200,10 +385,40 @@ class LifeControllerTests(unittest.TestCase):
         self.tick(63)
         self.assertEqual(life.model.pending, ("rest", "move"))
         with patch("time.monotonic", return_value=63.2):
-            life.prompt.buttons["rest", "later"].invoke()
-            life.prompt.buttons["move", "done"].invoke()
+            replies = [("rest", "later"), ("move", "done")]
+            for reply in reversed(replies) if reverse else replies:
+                life.prompt.buttons[reply].invoke()
         self.assertEqual(self.window.rest_session.phase, RestPhase.RESTING)
         self.assertAlmostEqual(life.model.next_due("rest"), 663.2)
+        return life
+
+    def test_move_done_does_not_replace_work_rest_snooze(self):
+        life = self.movement_with_snoozed_rest()
+        with patch("time.monotonic", return_value=68.2):
+            self.window.rest_window.buttons[1].invoke()
+        self.assertAlmostEqual(life.model.next_due("rest"), 663.2)
+        self.assertAlmostEqual(self.window.work_buddy.next_break_at, 663.2)
+
+    def test_movement_expiry_preserves_and_presents_work_snooze(self):
+        from lulu_pet.rest_session import RestPhase
+
+        life = self.movement_with_snoozed_rest(reverse=True)
+        w = self.window
+        w.companion = Companion.new(70)
+        for now in (80, 100, 120, 140, 160, 180, 183.2):
+            self.tick(now)
+            w._tick_rest(now)
+        self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+        self.assertAlmostEqual(life.model.next_due("rest"), 663.2)
+        self.assertAlmostEqual(w.work_buddy.next_break_at, 663.2)
+        life.model.configure(replace(life.model.options, move_enabled=False), 184)
+        w.companion = Companion.new(190)
+        for now in range(190, 664, 20):
+            self.tick(now)
+        self.tick(663.1)
+        self.assertEqual(life.model.pending, ())
+        self.tick(663.3)
+        self.assertEqual(life.model.pending, ("rest",))
 
     def test_calendar_only_card_acknowledgement_leaves_companion_idle(self):
         life = self.prepare()
@@ -265,6 +480,28 @@ class LifeControllerTests(unittest.TestCase):
         self.window.state = replace(self.window.state, quiet_mode=True)
         life.refresh_panel(10, self.wall+10, datetime(2026, 10, 23, 12))
         self.assertEqual(life.panel.remaining["water"].get(), "00:50")
+
+    def test_overview_uses_the_next_active_period_without_a_misleading_countdown(self):
+        life = self.prepare()
+        friday = datetime(2026, 12, 25)
+        with patch("time.monotonic", return_value=0), patch("time.time", return_value=friday.timestamp()):
+            life.open_panel()
+        water = life.panel.remaining["water"]
+        for local, start, end, weekdays, expected in (
+                (friday.replace(hour=17, minute=55), 540, 1080, True, "下周一 · 约 10:00"),
+                (friday.replace(hour=17), 540, 1080, False, "明天 · 约 10:00"),
+                (friday.replace(hour=8), 540, 1080, True, "今天 · 约 10:00"),
+                (friday.replace(hour=9), 540, 600, True, "间隔过长"),
+                (friday.replace(hour=23, minute=30), 1320, 360, True, "60:00 · 明天 00:30"),
+                (friday.replace(hour=23), 1320, 1320, True, "下周一 · 约 01:00")):
+            with self.subTest(local=local, start=start, end=end):
+                life.model.configure(replace(life.model.options, schedule_enabled=True, water_minutes=60,
+                                             weekdays_only=weekdays, start_minute=start, end_minute=end), 0)
+                life.refresh_panel(0, local.timestamp(), local)
+                self.assertEqual(water.get(), expected)
+        self.window.state = replace(self.window.state, paused=True)
+        life.refresh_panel(0, local.timestamp(), local)
+        self.assertEqual(water.get(), "60:00")
 
     def test_manual_done_shows_brief_confirmation_without_a_new_timer(self):
         life = self.prepare()

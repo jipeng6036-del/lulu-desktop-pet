@@ -1,14 +1,120 @@
 import unittest
 from pathlib import Path
+from random import Random
 from threading import Event
+from unittest.mock import patch
+from lulu_pet import desktop_image
 from lulu_pet.clip_library import ClipLibrary
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+from lulu_pet.animation import transform_pose
 from lulu_pet.desktop_image import DetailLookahead, color_key_image, contact_shadow, resize_sprite
 
 
+def full_frame_key(source):
+    """Uncropped matte removal, including the real canvas boundary."""
+    r, g, b, a = source.split()
+    mask = a.point(lambda v: 255 if v >= 96 else 0)
+    core = mask.filter(ImageFilter.BoxBlur(2)).point(lambda v: 255 if v == 255 else 0)
+    low = ImageChops.darker(r, ImageChops.darker(g, b))
+    high = ImageChops.lighter(r, ImageChops.lighter(g, b))
+    pale = low.point(lambda v: 255 if v >= 159 else 0)
+    neutral = ImageChops.subtract(high, low).point(lambda v: 255 if v < 86 else 0)
+    rim = ImageChops.multiply(ImageChops.multiply(pale, neutral), ImageChops.subtract(mask, core))
+    interior = source.copy()
+    interior.putalpha(core)
+    bleed = interior.convert("RGBa").filter(ImageFilter.BoxBlur(3)).convert("RGBA")
+    valid = bleed.getchannel("A").point(lambda v: 255 if v >= 20 else 0)
+    delta = ImageChops.subtract(b, bleed.getchannel("B")).point(lambda v: max(0, min(255, (v-10)*12)))
+    result = Image.composite(bleed, source, ImageChops.multiply(rim, ImageChops.multiply(valid, delta)))
+    result.putalpha(mask)
+    return result
+
+
 class DesktopImageTests(unittest.TestCase):
+    def test_pose_transform_matches_full_bicubic_pixels_without_moving_the_origin(self):
+        rng = Random(915)
+        for left, top in ((0, 0), (39, 6), (7, 70), (47, 70)):
+            source = Image.new("RGBA", (84, 99), (213, 120, 33, 0))
+            source.info["origin"] = (left, top)
+            source.paste(Image.frombytes("RGBA", (37, 29), rng.randbytes(37 * 29 * 4)), (left, top))
+            original = source.tobytes()
+            for matrix in ((1., 0., 0., 0., 1., 0.), (.8, 0., -.7, 0., 1.6, .1),
+                           (1.1, 0., .05, 0., 1., .25), (1., .015, -.2, -.015, 1., 1.1),
+                           (1.002004008016032, 0., -.3847695390781496, 0., 1.0032102728731942, -1.2006420545746437)):
+                with self.subTest(offset=(left, top), matrix=matrix):
+                    expected = source.convert("RGBa").transform(
+                        source.size, Image.Transform.AFFINE, matrix, resample=Image.Resampling.BICUBIC).convert("RGBA")
+                    frame = transform_pose(source, source.size, matrix)
+                    self.assertEqual(frame.tobytes(), expected.tobytes())
+                    self.assertEqual(frame.info, expected.info)
+                    self.assertEqual(source.tobytes(), original)
+
+    def test_small_patch_and_scattered_rim_preserve_partial_color_blends(self):
+        for scattered in (False, True):
+            with self.subTest(scattered=scattered):
+                frame = Image.new("RGBA", (377, 409))
+                draw = ImageDraw.Draw(frame)
+                edge = (159, 180, 200, 96)
+                if scattered:
+                    draw.ellipse((30, 15, 350, 397), fill=(90, 120, 180, 255), outline=edge, width=2)
+                else:
+                    draw.rectangle((5, 15, 350, 397), fill=(90, 120, 180, 255))
+                    draw.line((120, 15, 125, 15), fill=edge)
+                weights = []
+                original = desktop_image._matte_colors
+
+                def track(image, mask):
+                    bleed, weight = original(image, mask)
+                    weights.append(weight)
+                    return bleed, weight
+
+                with patch.object(desktop_image, "_matte_colors", track):
+                    result = color_key_image(frame)
+                self.assertEqual(result.tobytes(), full_frame_key(frame).tobytes())
+                self.assertEqual(len(weights), 1)
+                self.assertTrue(any(weights[0].histogram()[1:255]))
+                if scattered:
+                    self.assertGreater(weights[0].height, frame.height)
+                else:
+                    self.assertLess(weights[0].width, 20)
+
+    def test_dense_tiles_do_not_trigger_a_longer_strip_for_a_marginal_saving(self):
+        frame = Image.new("RGBA", (377, 409))
+        draw = ImageDraw.Draw(frame)
+        for top in range(8, 404, 80):
+            draw.rectangle((10, top, 366, top+66), fill=(90, 120, 180, 255), outline=(159, 180, 200, 96), width=2)
+        with patch.object(desktop_image, "_matte_colors", wraps=desktop_image._matte_colors) as colors:
+            result = color_key_image(frame)
+        self.assertEqual(result.tobytes(), full_frame_key(frame).tobytes())
+        self.assertLessEqual(colors.call_args.args[0].height, frame.height)
+
+    def test_sparse_and_scattered_edges_match_complete_frame_in_all_channels(self):
+        random = Random(316)
+        samples = []
+        for size in ((1, 1), (7, 11), (192, 208), (240, 260), (377, 409), (538, 582)):
+            width, height = size
+            samples.append(Image.frombytes("RGBA", size, random.randbytes(width*height*4)))
+            if width < 100:
+                continue
+            for extra in (0, 22):
+                frame = Image.new("RGBA", size, (227, 192, 164, 4))
+                draw = ImageDraw.Draw(frame)
+                draw.ellipse((extra, extra, width-1-extra, height-1-extra),
+                             fill=(177, 110, 40, 255), outline=(228, 208, 203, 100), width=2)
+                # Cross multiple interior boundaries and put pale pixels on
+                # both sides of tiny gaps, with a transparent background.
+                for x in range(extra, width-extra, 19):
+                    draw.line((x, height//2-1, x, height//2+1), fill=(159, 210, 220, 96))
+                draw.line((extra, height//2, width-extra, height//2), fill=(122, 180, 210, 95))
+                samples.append(frame)
+        for index, source in enumerate(samples):
+            with self.subTest(index=index, size=source.size):
+                before = source.tobytes()
+                self.assertEqual(color_key_image(source).tobytes(), full_frame_key(source).tobytes())
+                self.assertEqual(source.tobytes(), before)
+
     def test_sparse_resize_preserves_lanczos_rgba_at_both_axes_and_borders(self):
         source = Image.new("RGBA", (192, 208), (11, 244, 76, 0))
         patch = Image.new("RGBA", (68, 117))
@@ -82,7 +188,7 @@ class DesktopImageTests(unittest.TestCase):
         source.putdata([(239, 168, 42, alpha) for alpha in range(256)])
         before = source.tobytes()
         output = color_key_image(source)
-        self.assertEqual(set(output.getchannel("A").getdata()), {0, 255})
+        self.assertEqual(set(output.getchannel("A").tobytes()), {0, 255})
         self.assertEqual(output.getpixel((95, 0)), (239, 168, 42, 0))
         self.assertEqual(output.getpixel((96, 0)), (239, 168, 42, 255))
         self.assertEqual(source.tobytes(), before)

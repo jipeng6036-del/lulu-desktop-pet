@@ -65,8 +65,8 @@ class SleepLidAssetsTests(unittest.TestCase):
                     frame = self.library.frame("sleep-enter", index / FPS)
                     pupil_area = frame.crop((x - 4, eye_line - 6, x + 5, eye_line - 1))
                     lid_area = frame.crop((x - 4, eye_line, x + 5, eye_line + 5))
-                    self.assertGreater(min(pupil_area.getchannel("R").getdata()), 228)
-                    self.assertLess(min(lid_area.getchannel("R").getdata()), 50)
+                    self.assertGreater(pupil_area.getchannel("R").getextrema()[0], 228)
+                    self.assertLess(lid_area.getchannel("R").getextrema()[0], 50)
 
     def test_edited_descent_is_the_shared_first_frame_for_wake_and_lift(self):
         images = {path.name: sorted(path.glob("frame_*.png")) for path in ASSETS.iterdir() if path.is_dir()}

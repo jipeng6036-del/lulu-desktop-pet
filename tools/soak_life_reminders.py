@@ -6,12 +6,14 @@ or visible notifications. It does not replace visual, focus, or lock-screen QA.
 
 import argparse
 from dataclasses import replace
+import gc
 import hashlib
 import json
 from pathlib import Path
 import sys
 import time
 import tkinter as tk
+from weakref import WeakSet
 
 from benchmark_lulu import memory_mib
 
@@ -58,6 +60,7 @@ def main():
               "errors": errors, "status": "running", "requested_seconds": args.seconds,
               "settings_cycles": [], "exercise_settings": args.exercise_settings}
     seen = set()
+    editors = WeakSet()
     frame_count = 0
     original = pet._show_current_frame
 
@@ -75,6 +78,9 @@ def main():
                                   "frames": frame_count, "clip_cache": len(pet.animator.clips.cache),
                                   "photo_cache": len(pet.photo_cache), "photo_cache_bytes": pet.photo_cache_bytes,
                                   "image_count": len(root.tk.call("image", "names")),
+                                  "editor_count": len(editors),
+                                  "variable_count": len(root.tk.splitlist(root.tk.call("info", "globals", "PY_VAR*"))),
+                                  "font_count": len(root.tk.splitlist(root.tk.call("font", "names"))),
                                   "timer_count": len(root.tk.call("after", "info")),
                                   "top_levels": sum(isinstance(w, tk.Toplevel) for w in root.winfo_children())})
         save()
@@ -112,6 +118,7 @@ def main():
         if not pet.life.model.pending and not pet.life.away and pet.companion.action == Action.NONE:
             pet._open_settings("companion")
             settings = pet.settings_window
+            editors.add(settings)
             settings.window.attributes("-alpha", 0)
             settings.reduced_var.set(not pet.preferences.behavior.reduced_motion)
             settings.apply()
@@ -133,7 +140,9 @@ def main():
         root.after(15000, exercise_settings)
 
     def finish():
+        gc.collect()
         snapshot()
+        report["retained_editors"] = len(editors)
         report["elapsed_seconds"] = time.monotonic()-start
         report["cpu_one_core_percent"] = 100*(time.process_time()-cpu)/report["elapsed_seconds"]
         report["offers"] = len(seen)
@@ -144,7 +153,7 @@ def main():
         report["status"] = "completed"
         warmed = [sample["memory_mib"] for sample in report["samples"] if sample["seconds"] >= min(300, args.seconds/3)]
         report["warm_memory_range_mib"] = [min(warmed), max(warmed)] if warmed else None
-        report["ok"] = (not errors and report["settings_roundtrip"] and not report["temp_files"]
+        report["ok"] = (not errors and not editors and report["settings_roundtrip"] and not report["temp_files"]
                         and len(seen) >= max(1, args.seconds//600) and all(e.get("accepted", True) for e in report["events"])
                         and all(s["clip_cache"] <= 2 and s["photo_cache"] <= 32 and s["top_levels"] <= (3 if args.exercise_settings else 1)
                                 for s in report["samples"]))

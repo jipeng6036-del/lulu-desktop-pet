@@ -1,6 +1,6 @@
 """Select authored turn and stride poses without resetting the feet on a reversal."""
 from math import hypot, tau
-from lulu_pet.clip_library import ClipLibrary
+from lulu_pet.clip_library import ClipLibrary, PAGE_CACHE_LIMIT
 
 TURN_FRAMES=13
 PHASES=18
@@ -21,13 +21,17 @@ def gait_index(yaw, phase, stride=None):
 
 class GaitPlayer:
     def __init__(self,root,prefix="gait"):
-        self.clips=ClipLibrary(root,cache_limit=2,compact=True)
+        # Two stride levels in each direction survive a quick reversal.
+        # Empty-handed motion shares at most 72 base poses (about 11 MiB).
+        pages = 4*PHASES if prefix == "gait" else PAGE_CACHE_LIMIT
+        self.clips = ClipLibrary(root, cache_limit=2, compact=True, page_cache_limit=pages)
         self.prefix=prefix
         self.yaw=0.0
         self.phase=0.0
         self.last_at=None
         self.neutral_at=0.0
         self.was_walking=False
+        self.keep_pages_until = None
         self.hit_targets = None
         self.last_token = None
         self.clear_contact()
@@ -107,11 +111,15 @@ class GaitPlayer:
         self.last_token = None
         walking=ambient is not None and ambient.walking
         if walking:
+            self.keep_pages_until = now + 2
             self.neutral_at = 0.0
             self.yaw=ambient.facing
             self.phase=ambient.step_phase
             self.was_walking=True
         elif self.last_at is None or abs(self.yaw)<.025:
+            if self.keep_pages_until is not None and now >= self.keep_pages_until:
+                self.clips.trim_pages(PAGE_CACHE_LIMIT)
+                self.keep_pages_until = None
             self.last_at=None
             self.was_walking=False
             return None

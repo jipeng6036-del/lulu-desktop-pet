@@ -12,13 +12,14 @@ from lulu_pet.movement import Point
 from lulu_pet.frame_pacing import InteractionTimer
 from lulu_pet.session_presence import desktop_available
 from lulu_pet.window_styles import (
-    MACOS, bind_context_menu, forward_overlay_close, native_mouse_state, noactivate_mover, overlay_background,
-    own_overlay_window, repaint_overlay, set_noactivate, set_passthrough, sprite_label,
+    MACOS, bind_context_menu, bind_escape, forward_overlay_close, native_mouse_state, noactivate_mover, overlay_background,
+    own_overlay_window, predates_press, repaint_overlay, set_noactivate, set_passthrough, sprite_label,
 )
 
 
 LOGGER = logging.getLogger(__name__)
 DRAG_POLL_MS = 4
+SAMPLE_RETRY_MS = 40
 DISMISSED_DRAG_OPACITY = 0.04
 
 
@@ -57,7 +58,9 @@ class ToyWindow:
         self._native_capture = None
         self._drag_timer = InteractionTimer()
         self._saw_primary_down = False
+        self._waiting_for_sample = False
         self._first_button_up = None
+        self._retried_up = False
         self.closed = False
         self.retiring = False
         self.retire_job = None
@@ -68,7 +71,7 @@ class ToyWindow:
         self.label.bind("<B1-Motion>", self._drag)
         self.label.bind("<ButtonRelease-1>", self._release)
         bind_context_menu(self.label, lambda event: on_cancel())
-        self.window.bind("<Escape>", lambda event: on_cancel())
+        bind_escape(root, self.window, lambda event: on_cancel())
         self.window.bind("<Unmap>", self._unmap)
 
     def show(self, center: Point, angle: float = 0.0, opacity: float = 1.0, *, floor: int | None = None) -> None:
@@ -181,9 +184,6 @@ class ToyWindow:
         # This separate, click-through surface lets the ball's own hit mask
         # remain just the fruit even when its contact shadow extends below it.
         if self.shadow is None:
-            from PIL import Image, ImageDraw, ImageTk
-            from lulu_pet.window_styles import MACOS
-
             color = "#f7fbff"
             width, height = max(5, round(self.image.width() * .57)), max(3, round(self.image.width() * .095))
             shadow = tk.Toplevel(self.window.master)
@@ -193,10 +193,18 @@ class ToyWindow:
             shadow.attributes("-topmost", True)
             shadow.attributes("-alpha", .42)
             background = overlay_background(shadow, color)
-            image = Image.new("RGBA" if MACOS else "RGB", (width, height), (0, 0, 0, 0) if MACOS else color)
-            ImageDraw.Draw(image).ellipse((0, 0, width - 1, height - 1), fill="#50483c")
-            self.shadow_photo = ImageTk.PhotoImage(image, master=shadow)
-            sprite_label(shadow, image=self.shadow_photo, bg=background, bd=0, highlightthickness=0).pack()
+            try:
+                from PIL import Image, ImageDraw, ImageTk
+            except ImportError:
+                canvas = tk.Canvas(shadow, width=width, height=height, background=background,
+                                   borderwidth=0, highlightthickness=0, takefocus=False)
+                canvas.create_oval(0, 0, width, height, fill="#50483c", outline="")
+                canvas.pack()
+            else:
+                image = Image.new("RGBA" if MACOS else "RGB", (width, height), (0, 0, 0, 0) if MACOS else color)
+                ImageDraw.Draw(image).ellipse((0, 0, width - 1, height - 1), fill="#50483c")
+                self.shadow_photo = ImageTk.PhotoImage(image, master=shadow)
+                sprite_label(shadow, image=self.shadow_photo, bg=background, bd=0, highlightthickness=0).pack()
             try:
                 own_overlay_window(shadow, self.window.master)
                 set_passthrough(shadow, True)
@@ -205,7 +213,8 @@ class ToyWindow:
                 LOGGER.exception("Could not show an orange contact shadow")
                 return
             self.shadow = shadow
-        width, height = self.shadow_photo.width(), self.shadow_photo.height()
+            self.shadow_size = width, height
+        width, height = self.shadow_size
         self.shadow.geometry(f"{width}x{height}+{center.x - width // 2}+{center.y - height // 2}")
         if self.shadow_center is None:
             self.shadow.deiconify()
@@ -235,14 +244,14 @@ class ToyWindow:
             # Tk already starts an implicit button capture. An explicit grab-release
             # while the physical button is down can replay a press into the app below.
             native = native_mouse_state()
-            if native is None:
-                # A delivered Tk press can still use its implicit capture if
-                # the system-wide pointer sample is temporarily unavailable.
+            self._waiting_for_sample = native is None
+            self._drag_foreground = native.foreground if native else None
+            self._native_capture = None
+            self._saw_primary_down = bool(native and native.primary_down)
+            if self._saw_primary_down and self._capture_lost(native.capture):
+                self._finish_drag(self._gesture)
                 return
-            self._drag_foreground = native.foreground
-            self._native_capture = native.capture
-            self._saw_primary_down = native.primary_down
-            self._drag_timer.set_active(True)
+            self._drag_timer.set_active(not self._waiting_for_sample)
             self._schedule_drag_poll(self._gesture)
         elif not self.free_drag and self.label.winfo_viewable():
             try:
@@ -251,6 +260,8 @@ class ToyWindow:
                 self._finish_drag(self._gesture)
 
     def _drag(self, event: tk.Event) -> None:
+        if predates_press(event, self._press_time):
+            return
         point = Point(event.x_root, event.y_root)
         if self.free_drag and self._native_capture is not None:
             # A queued motion can describe a point the Windows cursor already
@@ -266,15 +277,25 @@ class ToyWindow:
             self._move_drag(point)
 
     def _release(self, event: tk.Event) -> None:
-        release_time = getattr(event, "time", None)
-        if isinstance(release_time, int) and isinstance(self._press_time, int):
-            # Tk mouse times use the Win32 millisecond counter, including wraparound.
-            if (release_time - self._press_time) & 0x80000000:
-                return
+        if predates_press(event, self._press_time):
+            return
         if self._dismiss_job is not None:
             if not self._follow_dismissed_drag():
                 self._finish_hiding()
             return
+        if self.dragging and self._native_capture is not None:
+            # A queued up can beat the next poll after another window takes
+            # capture. A normal up, however, already has no capture on Win32.
+            native = native_mouse_state()
+            if native is None:
+                # A successful poll can already have seen up. Honor the
+                # queued Tk point only while that same desktop is available.
+                lost = self._first_button_up is None or not desktop_available()
+            else:
+                lost = native.primary_down and self._capture_lost(native.capture)
+            if lost:
+                self._finish_drag(self._gesture)
+                return
         self._finish_drag(self._gesture, Point(event.x_root, event.y_root))
 
     def _move_drag(self, point: Point) -> None:
@@ -283,23 +304,43 @@ class ToyWindow:
             self.on_drag(point)
 
     def _schedule_drag_poll(self, gesture: int) -> None:
-        self._drag_job = self.window.after(DRAG_POLL_MS, self._poll_drag, gesture)
+        delay = SAMPLE_RETRY_MS if self._waiting_for_sample else DRAG_POLL_MS
+        self._drag_job = self.window.after(delay, self._poll_drag, gesture)
 
     def _poll_drag(self, gesture: int) -> None:
         if not self.dragging or gesture != self._gesture:
             return
         self._drag_job = None
         native = native_mouse_state()
+        if (native is None and self._first_button_up is not None and self._saw_primary_down
+                and self.label.grab_current() is None and desktop_available()):
+            # One failed read between the first up sample and Tk's release
+            # is inconclusive. Allow one more poll before using that point.
+            if self._retried_up:
+                self._finish_drag(gesture, self._first_button_up)
+            else:
+                self._retried_up = True
+                self._schedule_drag_poll(gesture)
+            return
+        if self._waiting_for_sample:
+            # Keep Tk's implicit capture usable when the first native sample
+            # failed, but recover detection of missed releases as soon as possible.
+            if native is None:
+                self._schedule_drag_poll(gesture)
+                return
+            self._waiting_for_sample = False
+            self._drag_timer.set_active(True)
         if (native is None or self._foreground_changed(native.foreground)
                 or self.label.grab_current() is not None):
             self._finish_drag(gesture)
             return
         if native.primary_down:
-            if self._native_capture is not None and native.capture != self._native_capture:
+            if self._capture_lost(native.capture):
                 self._finish_drag(gesture)
                 return
             self._saw_primary_down = True
             self._first_button_up = None
+            self._retried_up = False
             self._move_drag(native.point)
         elif not desktop_available():
             self._finish_drag(gesture)
@@ -311,7 +352,15 @@ class ToyWindow:
         else:
             # Give the normal Tk button-release event priority over the fallback.
             self._first_button_up = native.point
-        self._schedule_drag_poll(gesture)
+        if self.dragging and gesture == self._gesture:
+            self._schedule_drag_poll(gesture)
+
+    def _capture_lost(self, capture):
+        if self._native_capture is None and capture is not None:
+            if capture != self.label.winfo_id():
+                return True
+            self._native_capture = capture
+        return capture != self._native_capture
 
     def _foreground_changed(self, foreground: int) -> bool:
         if not foreground:
@@ -347,6 +396,7 @@ class ToyWindow:
         if not self.free_drag and self.label.grab_current() is self.label:
             self.label.grab_release()
         self._first_button_up = None
+        self._retried_up = False
         self.label.configure(cursor="hand2")
 
     def _follow_dismissed_drag(self) -> bool:
