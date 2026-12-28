@@ -17,6 +17,11 @@ VISIBLE = [0 if value < 16 else 255 for value in range(256)]
 NEAR_OPAQUE = [0 if value < 240 else 255 for value in range(256)]
 DARK_EDGE_WEIGHT = [max(0, min(255, (155 - red) * 5)) for red in range(256)]
 DARK_EDGE_DELTA = [max(0, min(255, (difference - 48) * 8)) for difference in range(256)]
+ENOUGH_COVERAGE = [0]*20 + [255]*236
+MATTE_RADIUS = 3
+# Cropping, placing and copying a tile back has a fixed cost. Require a
+# meaningful reduction in blurred area for every tile we would move.
+MIN_SAVED_PIXELS_PER_TILE = 2000
 
 
 def resize_sprite(image: Image.Image, size: tuple[int, int]) -> Image.Image:
@@ -70,32 +75,107 @@ def _padded_box(box, padding, size):
             min(size[0],right+padding),min(size[1],bottom+padding))
 
 
+def _matte_mask(local, edge):
+    r, g, b, _ = local.split()
+    low = ImageChops.darker(ImageChops.darker(r, g), b)
+    # With a binary edge, min(low, edge) is zero everywhere else. Most
+    # frames only need the chroma test near a prop, or nowhere at all.
+    pale = ImageChops.darker(low, edge).point(PALE)
+    box = pale.getbbox()
+    if not box:
+        return None
+    left, top, right, bottom = box
+    sparse = (right-left)*(bottom-top)*2 < local.width*local.height
+    if sparse:
+        r, g, b, low = (channel.crop(box) for channel in (r, g, b, low))
+    high = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    neutral = ImageChops.subtract(high, low).point(LOW_CHROMA)
+    if not sparse:
+        return ImageChops.multiply(pale, neutral)
+    pale.paste(ImageChops.multiply(pale.crop(box), neutral), box)
+    return pale
+
+
+def _matte_tiles(mask, bounds):
+    """Find disjoint pieces of a large rim, leaving room for the blur."""
+    left, top, right, bottom = bounds
+    width, height = right-left, bottom-top
+    if (width*height < 36000 or
+            min(left, top, mask.width-right, mask.height-bottom) < MATTE_RADIUS):
+        return []
+    # Bound bookkeeping for large sprites. The grid only partitions the
+    # mask; it never changes sampling coordinates or image resolution.
+    columns = min(5, max(1, round(width/74)))
+    rows = min(6, max(1, round(height/84)))
+    pieces = []
+    for row in range(rows):
+        for col in range(columns):
+            x, y = left + col*width//columns, top + row*height//rows
+            cell = x, y, left + (col+1)*width//columns, top + (row+1)*height//rows
+            ink = mask.crop(cell).getbbox()
+            if ink:
+                pieces.append((x+ink[0], y+ink[1], x+ink[2], y+ink[3]))
+    return pieces
+
+
+def _matte_colors(interior, mask):
+    bleed = interior.convert("RGBa").filter(ImageFilter.BoxBlur(MATTE_RADIUS)).convert("RGBA")
+    valid = bleed.getchannel("A").point(ENOUGH_COVERAGE)
+    excess = ImageChops.subtract(interior.getchannel("B"), bleed.getchannel("B")).point(MATTE_DELTA)
+    return bleed, ImageChops.multiply(mask, ImageChops.multiply(valid, excess))
+
+
+def _correct_matte(output, origin, local, core, mask, bounds):
+    tiles = _matte_tiles(mask, bounds)
+    pad = MATTE_RADIUS
+    width = max((r-l for l, t, r, b in tiles), default=0) + 2*pad
+    height = sum(b-t+2*pad for l, t, r, b in tiles)
+    support = _padded_box(bounds, pad, local.size)
+    saved = (support[2]-support[0])*(support[3]-support[1]) - width*height
+    if len(tiles) < 2 or saved < len(tiles)*MIN_SAVED_PIXELS_PER_TILE:
+        interior = local.crop(support)
+        interior.putalpha(core.crop(support))
+        bleed, weight = _matte_colors(interior, mask.crop(support))
+        output.paste(bleed, (origin[0]+support[0], origin[1]+support[1]), weight)
+        return
+
+    # Pack the edge pieces into one blur pass. Each piece has the complete
+    # neighbourhood from the original image. Only the unpadded centres are
+    # written back, so even adjacent tiles blend each output pixel once.
+    strip = Image.new("RGBA", (width, height))
+    selected = Image.new("L", strip.size)
+    destinations = []
+    y = 0
+    for left, top, right, bottom in tiles:
+        area = left-pad, top-pad, right+pad, bottom+pad
+        piece = local.crop(area)
+        piece.putalpha(core.crop(area))
+        strip.paste(piece, (0, y))
+        selected.paste(mask.crop((left, top, right, bottom)), (pad, y+pad))
+        centre = pad, y+pad, pad+right-left, y+pad+bottom-top
+        destinations.append((centre, (origin[0]+left, origin[1]+top)))
+        y += piece.height
+    bleed, weight = _matte_colors(strip, selected)
+    for centre, destination in destinations:
+        output.paste(bleed.crop(centre), destination, weight.crop(centre))
+
+
 def color_key_image(image: Image.Image) -> Image.Image:
-    output=image.copy()
-    mask=image.getchannel("A").point(ALPHA_TABLE)
-    bounds=mask.getbbox()
+    output = image.copy()
+    mask = image.getchannel("A").point(ALPHA_TABLE)
+    bounds = mask.getbbox()
     if bounds:
-        # Blurs only read neighbouring pixels. Keep their exact support so
-        # cropping away empty desktop area changes no output colours.
-        region=_padded_box(bounds,5,image.size)
-        local=image.crop(region)
-        solid=mask.crop(region)
-        core=solid.filter(ImageFilter.BoxBlur(2)).point(SOLID)
-        r,g,b,_=local.split()
-        low=ImageChops.darker(ImageChops.darker(r,g),b)
-        high=ImageChops.lighter(ImageChops.lighter(r,g),b)
-        pale=ImageChops.multiply(low.point(PALE),ImageChops.subtract(high,low).point(LOW_CHROMA))
-        suspects=ImageChops.multiply(pale,ImageChops.subtract(solid,core))
-        rim=suspects.getbbox()
+        # One transparent row/column is enough for Pillow's replicated
+        # border. On large images retain the full support for tiled blurs.
+        padding = MATTE_RADIUS if image.width*image.height > 100000 else 1
+        region = _padded_box(bounds, padding, image.size)
+        local = image.crop(region)
+        solid = mask.crop(region)
+        core = solid.filter(ImageFilter.BoxBlur(2)).point(SOLID)
+        suspects = _matte_mask(local, ImageChops.subtract(solid, core))
+        rim = suspects.getbbox() if suspects is not None else None
         if rim:
-            support=_padded_box(rim,3,local.size)
-            interior=local.crop(support)
-            interior.putalpha(core.crop(support))
-            bleed=interior.convert("RGBa").filter(ImageFilter.BoxBlur(3)).convert("RGBA")
-            valid=bleed.getchannel("A").point(lambda x:255 if x>=20 else 0)
-            excess=ImageChops.subtract(b.crop(support),bleed.getchannel("B")).point(MATTE_DELTA)
-            weight=ImageChops.multiply(suspects.crop(support),ImageChops.multiply(valid,excess))
-            output.paste(bleed,(region[0]+support[0],region[1]+support[1]),weight)
+            _correct_matte(output, region, local, core, suspects, rim)
     output.putalpha(mask)
     return output
 

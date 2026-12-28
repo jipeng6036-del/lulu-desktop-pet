@@ -50,6 +50,63 @@ class RestWindowTests(unittest.TestCase):
         self.assertEqual(self.window.rest_session.phase, RestPhase.IDLE)
         self.assertNotEqual(self.window.companion.action, Action.SLEEP)
 
+    def click_primary(self, stamp, point=None):
+        self.root.update()
+        button = self.window.rest_window.buttons[0]
+        if point is None:
+            point = (button.winfo_rootx()+button.winfo_width()//2,
+                     button.winfo_rooty()+button.winfo_height()//2)
+        x, y = point[0]-button.winfo_rootx(), point[1]-button.winfo_rooty()
+        self.assertTrue(0 <= x < button.winfo_width() and 0 <= y < button.winfo_height())
+        for event, when in (("<ButtonPress-1>", stamp), ("<ButtonRelease-1>", stamp+40)):
+            button.event_generate(event, time=when, x=x, y=y, rootx=point[0], rooty=point[1])
+        return point
+
+    def test_double_click_does_not_select_the_replacement_action(self):
+        w = self.window
+        self.root.geometry("+700+600")
+        self.root.update()
+        self.invite()
+        with patch("time.monotonic", return_value=106):
+            point = self.click_primary(1000)
+            self.assertEqual(w.rest_session.phase, RestPhase.RESTING)
+            self.click_primary(1100, point)
+            self.assertIsNone(w.rest_session.suspended_at)
+        with patch("time.monotonic", return_value=108):
+            point = self.click_primary(3000)
+            self.assertEqual(w.rest_session.suspended_at, 108)
+            self.click_primary(3100, point)
+            self.assertEqual(w.rest_session.suspended_at, 108)
+        with patch("time.monotonic", return_value=109):
+            self.click_primary(4100)
+            self.assertIsNone(w.rest_session.suspended_at)
+            self.assertEqual(w.rest_session.rest_until, 227)
+
+    def test_card_rejects_a_late_release_after_a_menu_change_or_hide(self):
+        w = self.window
+        w._start_rest_now()
+        self.root.update()
+        card = w.rest_window
+        button = card.buttons[0]
+        button.event_generate("<ButtonPress-1>", x=10, y=10, time=1000)
+        self.assertTrue(button.instate(["pressed"]))
+        w.rest_pause_var.set(True)
+        w._toggle_rest_pause()
+        self.root.update()
+        button.event_generate("<ButtonRelease-1>", x=10, y=10, time=1060)
+        self.assertTrue(w.rest_pause_var.get())
+        self.assertFalse(button.instate(["pressed"]))
+
+        button.event_generate("<ButtonPress-1>", x=10, y=10, time=2000)
+        card.hide()
+        w._sync_rest_window(w._now())
+        self.root.update()
+        button.event_generate("<ButtonRelease-1>", x=10, y=10, time=2070)
+        self.assertTrue(w.rest_pause_var.get())
+        self.assertFalse(button.instate(["pressed"]))
+        self.click_primary(2130)
+        self.assertFalse(w.rest_pause_var.get())
+
     def test_head_touch_dismisses_offer_without_changing_reminder_setting(self):
         self.invite()
         with patch("lulu_pet.pet_window.time.monotonic", return_value=106):
@@ -105,3 +162,116 @@ class RestWindowTests(unittest.TestCase):
         with patch("lulu_pet.pet_window.time.monotonic", return_value=310):
             self.window._toggle_rest_pause()
         self.assertEqual(self.window.work_buddy.next_break_at, 310+75*60)
+
+    def test_end_while_suspended_resets_only_the_current_session(self):
+        from lulu_pet.session_presence import SessionPresence
+        w = self.window
+        w.life.presence = SessionPresence(lambda: True)
+        now = w.life.model.last_tick + 5
+        with patch("time.monotonic", side_effect=lambda: now):
+            w.state = replace(w.state, work_mode=True)
+            w.break_var.set(25)
+            w._change_break_interval()
+            w._start_rest_now()
+            self.root.update()
+            controls = w.rest_window
+            now += 30
+            w._sync_rest_window(now)
+            self.assertEqual(controls.countdown.get(), "01:30")
+            self.assertAlmostEqual(controls.fraction, .75)
+            controls.buttons[0].invoke()
+            w.life.tick(now)
+            self.assertIsNone(w.life.model.next_due("rest"))
+            now += 30
+            w._sync_rest_window(now)
+            self.assertEqual(controls.countdown.get(), "01:30")
+            self.assertAlmostEqual(controls.fraction, .75)
+            controls.buttons[1].invoke()
+            self.assertFalse(w.rest_pause_var.get())
+            self.assertIsNone(w.rest_session.suspended_at)
+            self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+            self.assertFalse(controls.visible)
+            self.assertEqual(w.life.model.next_due("rest"), now + 25*60)
+            self.assertEqual(w.work_buddy.next_break_at, now + 25*60)
+            now += 10
+            controls.buttons[0].invoke()
+            w._on_rest_choice("end")
+            self.assertFalse(w.rest_pause_var.get())
+            self.assertEqual(w.life.model.remaining("rest", now), 1490)
+            w._start_rest_now()
+            self.assertEqual(w.rest_session.phase, RestPhase.RESTING)
+
+    def test_pausing_reuses_commands_and_preserves_the_window_and_buttons(self):
+        w = self.window
+        now = w.life.model.last_tick + 5
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_rest_now()
+            self.root.update()
+            card = w.rest_window
+            initial = card.window.geometry()
+            commands = tuple(str(b.cget("command")) for b in card.buttons)
+            for index in range(30):
+                now += .5
+                card.buttons[0].invoke()
+                self.root.update_idletasks()
+                self.assertEqual(card.window.geometry(), initial)
+                self.assertEqual(w.rest_pause_var.get(), index % 2 == 0)
+                self.assertEqual(tuple(str(b.cget("command")) for b in card.buttons), commands)
+            self.assertEqual(card.countdown.get(), "01:53")
+            self.assertFalse(card.buttons[2].winfo_ismapped())
+
+    def test_resting_never_replaces_a_meal_queued_during_wake(self):
+        from lulu_pet.companion import sleep
+        w = self.window
+        w.companion = sleep(w.companion, 100)
+        with patch("time.monotonic", return_value=102):
+            w._feed_from_menu()
+            w._start_rest_now()
+        self.assertEqual(w.companion.wake_into, Action.FEED)
+        self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+
+    def test_starting_local_pause_during_global_pause_preserves_countdown(self):
+        from lulu_pet.session_presence import SessionPresence
+        w = self.window
+        w.life.presence = SessionPresence(lambda: True)
+        now = w.life.model.last_tick + 2
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_rest_now()
+            now += 10
+            w.paused_var.set(True)
+            w._toggle_paused()
+            remaining = w.rest_session.remaining(now)
+            now += 25
+            w.rest_pause_var.set(True)
+            w._toggle_rest_pause()
+            now += 8
+            w.paused_var.set(False)
+            w._toggle_paused()
+            self.assertEqual(w.rest_session.remaining(now), remaining)
+            now += 6
+            w.rest_pause_var.set(False)
+            w._toggle_rest_pause()
+            self.assertEqual(w.rest_session.remaining(now), remaining)
+
+    def test_rest_deadline_waits_for_rhythm_and_removes_overlapping_controls(self):
+        w = self.window
+        now = w.life.model.last_tick + 5
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_rest_now()
+            w._sync_rest_window(now)
+            self.assertTrue(w.rest_window.visible)
+            now += 119
+            w.companion = begin(w.companion, Action.NONE, now)
+            w._start_fetch("rhythm")
+            self.assertTrue(w.game_busy)
+            w._tick_rest(now)
+            self.assertFalse(w.rest_window.visible)
+            now += 1
+            w._tick_rest(now)
+            self.assertEqual(w.rest_session.phase, RestPhase.FINISH)
+            self.assertNotEqual(w.companion.action, Action.WAVE)
+            self.assertTrue(w.game_card.window.winfo_exists())
+            w._cancel_fetch(restore=False)
+            w._tick_rest(now + .2)
+            self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+            self.assertEqual(w.companion.action, Action.WAVE)

@@ -33,6 +33,7 @@ class GroundPhase(str, Enum):
 
 class GroundGame:
     fixed_step = 1 / 120
+    pass_wait_seconds = 8
 
     def __init__(self, origin, area, now, scale=1.0, client_offset=Point(0, 0),
                  mode="roll", preferred_direction=1, steady=False):
@@ -286,7 +287,11 @@ class GroundGame:
             self.delivered = self.success = True
             self.last_at = now
             self._enter(GroundPhase.BACK, now)
-        elif now < self.deadline:
+        elif now >= self.deadline or now-self.phase_at >= self.pass_wait_seconds:
+            # Input can beat the timer callback at the end of the wait.
+            self.last_at = now
+            self._enter(GroundPhase.RETIRE, now)
+        else:
             pose_age = self.presentation(now)[1]
             self._launch(self.contact_x, minimum_duration=1.5)
             if self.mode == "pass":
@@ -364,7 +369,7 @@ class GroundGame:
             self.round_index = 1
             self.delivered = self.success = True
             self._enter(GroundPhase.RETIRE, now)
-        elif self.phase == GroundPhase.WAIT and age >= 8:
+        elif self.phase == GroundPhase.WAIT and age >= self.pass_wait_seconds:
             self._enter(GroundPhase.RETIRE, now)
         elif self.phase == GroundPhase.RETIRE and age >= 0.55:
             self._enter(GroundPhase.DONE, now)

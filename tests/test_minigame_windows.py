@@ -1,15 +1,41 @@
 from types import SimpleNamespace
+import tkinter as tk
 import unittest
 from unittest.mock import patch
 
 import test_life_controller as reminder_tests
 import test_orange_relay_window as orange_tests
+from lulu_pet.displays import Rect
 from lulu_pet.fetch_game import FetchPhase
 from lulu_pet.companion import sleep
-from lulu_pet.minigames import RhythmPhase
+from lulu_pet.game_window import GameCard, game_card_position
+from lulu_pet.minigames import RhythmGame, RhythmPhase
 from lulu_pet.movement import Point
+from lulu_pet.pet_state import PetMood
+from lulu_pet.precision_roll import RollPhase
 from lulu_pet.window_styles import NOACTIVATE, TRANSPARENT, NativeMouseState
 from window_test_support import overlay_input_style
+
+
+class GamePlacementTests(unittest.TestCase):
+    def test_prefer_above_then_use_a_free_side_on_a_short_display(self):
+        work = Rect(-1200, -200, 1200, 720)
+        actor = Rect(-750, 141, 300, 336)
+        palm = RhythmGame.palm_bounds(actor)
+        self.assertEqual(game_card_position(work, actor, 320, 200, (palm,)), Point(-760, -69))
+        short = Rect(work.x, 120, work.width, 400)
+        side = game_card_position(short, actor, 320, 200, (palm,))
+        self.assertEqual(side, Point(actor.x-330, 209))
+        self.assertEqual(short.clamp(side, 320, 200), side)
+
+    def test_avoid_a_playable_target_even_when_it_is_outside_the_pet(self):
+        work = Rect(-960, -80, 960, 720)
+        actor = Rect(-660, 202, 250, 282)
+        toy = Rect(-600, 104, 62, 62)
+        position = game_card_position(work, actor, 300, 160, (toy,))
+        # The default position above Lulu would cover the orange.
+        self.assertLessEqual(position.x + 300, actor.x)
+        self.assertEqual(work.clamp(position, 300, 160), position)
 
 
 class MinigameWindowTests(unittest.TestCase):
@@ -43,6 +69,454 @@ class MinigameWindowTests(unittest.TestCase):
     def press_palm(self, now):
         with patch("lulu_pet.pet_window.time.monotonic", return_value=now):
             self.window._on_press(self.palm_event())
+
+    def send_key(self, symbol, now, *, release=True, modifiers=0):
+        with patch("time.monotonic", return_value=now):
+            target = self.root.focus_get()
+            target.event_generate(f"<KeyPress-{symbol}>", state=modifiers)
+            if release:
+                target.event_generate(f"<KeyRelease-{symbol}>", state=modifiers)
+            self.root.update()
+
+    def test_rhythm_uses_one_space_per_press_and_never_steals_focus(self):
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("节奏击掌", 100)
+        w = self.window
+        game = w.rhythm_game
+        self.send_key("space", 100.5, release=False)
+        self.advance_game(102)
+        self.assertIn("空格", w.game_card.detail.cget("text"))
+        self.send_key("space", 102.1)
+        self.assertEqual(game.hits, 0)
+        self.send_key("space", 102.3, modifiers=4)
+        self.assertEqual(game.hits, 0)
+        self.send_key("space", 102.4, release=False)
+        self.send_key("space", 103.01)
+        self.assertEqual(game.hits, 1)
+        self.send_key("space", 103.06)
+        self.assertEqual(game.phase, RhythmPhase.NEXT)
+        self.assertIs(self.root.focus_get(), self.root)
+        self.advance_game(104)
+        self.advance_game(107)
+        self.advance_game(115)
+        self.assertEqual(game.phase, RhythmPhase.MISSED)
+        self.send_key("Return", 115.1)
+        self.assertEqual(game.phase, RhythmPhase.DEMO)
+        self.assertFalse(game.retry_available)
+        self.send_key("Escape", 115.3)
+        self.assertFalse(w.game_busy)
+        self.assertFalse(w.closed)
+
+    def test_keyboard_roll_and_result_restart_never_compete_with_an_active_drag(self):
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("橘子滚准 · 三球", 100)
+        w = self.window
+        game, card = w.precision_game, w.game_card
+        self.root.update()
+        bounds = card.window.geometry()
+        self.send_key("Up", 100.1)
+        self.assertEqual(game.phase, RollPhase.AIM)
+        self.assertIn("5%", card.detail.cget("text"))
+        self.send_key("Down", 100.2)
+        self.assertEqual(game.power, 0)
+        self.send_key("space", 100.3)
+        self.assertEqual(game.shots, 0)
+        for index, steps in enumerate((13, 18, 15)):
+            now = 101+4*index
+            for _ in range(steps):
+                self.send_key("Up", now)
+            self.assertEqual(card.meter_key[0], "power")
+            self.assertAlmostEqual(game.power, steps*.05)
+            self.send_key("space", now+.1)
+            self.assertEqual(game.shots, index+1)
+            w._advance_precision(now+2)
+            w._advance_precision(now+3.5)
+            self.root.update()
+            self.assertEqual(card.window.geometry(), bounds)
+        self.assertEqual(game.score, 3)
+        self.assertIn("回车", card.detail.cget("text"))
+        self.send_key("Return", 113)
+        self.assertIsNot(w.precision_game, game)
+        with patch("time.monotonic", return_value=113.1):
+            self.assertTrue(w._grab_precision(w.precision_game.ball_position))
+        self.send_key("Up", 113.2)
+        self.send_key("space", 113.3)
+        self.assertEqual(w.precision_game.phase, RollPhase.AIM)
+        self.assertEqual(w.precision_game.shots, 0)
+
+    def test_switching_focus_pauses_keyboard_input_without_resetting_the_aim(self):
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("橘子滚准 · 三球", 100)
+        w = self.window
+        for _ in range(9):
+            self.send_key("Up", 100.1)
+        game = w.precision_game
+        before = game.ball_position
+        other = tk.Toplevel(self.root)
+        field = tk.Entry(other)
+        field.pack()
+        self.root.update()
+        try:
+            field.focus_force()
+            self.root.update()
+            self.assertIn("已保留", w.game_card.detail.cget("text"))
+            self.send_key("Up", 101.1)
+            self.send_key("space", 101.2)
+            self.send_key("Return", 101.3)
+            self.assertEqual(game.shots, 0)
+            self.assertEqual(game.ball_position, before)
+            self.assertIs(self.root.focus_get(), field)
+            with patch("time.monotonic", return_value=101.5):
+                x, y = w.label.winfo_width() // 2, w.label.winfo_height() // 2
+                for _ in range(2):
+                    w.label.event_generate("<ButtonPress-1>", x=x, y=y)
+                    w.label.event_generate("<ButtonRelease-1>", x=x, y=y)
+                self.root.update()
+            self.assertIs(w.precision_game, game)
+            self.assertIsNone(w.drag_offset)
+            self.assertTrue(w.game_keys.focused())
+            self.assertIn("45%", w.game_card.detail.cget("text"))
+            self.assertIn("空格", w.game_card.detail.cget("text"))
+            self.send_key("space", 102.2)
+            self.assertEqual(game.shots, 1)
+        finally:
+            other.destroy()
+
+    def test_moving_lulu_during_an_aim_still_takes_over_the_game(self):
+        self.open_game("橘子滚准 · 三球", 100)
+        w = self.window
+        event = self.palm_event(.5, .5)
+        with patch("time.monotonic", return_value=100.1):
+            w._on_press(event)
+            self.assertIsNotNone(w.precision_game)
+            self.assertIsNotNone(w.drag_offset)
+            w._on_drag(SimpleNamespace(x_root=event.x_root+2, y_root=event.y_root))
+            self.assertIsNotNone(w.precision_game)
+            end = SimpleNamespace(x_root=event.x_root+48, y_root=event.y_root)
+            w._on_drag(end)
+            self.assertTrue(w.drag_active)
+            self.assertFalse(w.game_busy)
+            self.assertIsNone(w.game_card)
+            w._on_release(end)
+        self.assertIsNone(w.drag_offset)
+
+    def test_precision_keys_do_not_fire_while_the_pet_is_held(self):
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("橘子滚准 · 三球", 100)
+        w = self.window
+        for _ in range(10):
+            self.send_key("Up", 100.1)
+        game = w.precision_game
+        power = game.power
+        press = self.palm_event(.55, .68)
+        with patch("time.monotonic", return_value=100.2):
+            w._on_press(press)
+        self.assertIsNotNone(w.drag_offset)
+        self.send_key("Up", 100.3)
+        self.send_key("space", 100.4, release=False)
+        self.assertEqual((game.power, game.shots), (power, 0))
+        with patch("time.monotonic", return_value=100.5):
+            w._on_release(press)
+        self.send_key("space", 100.6)
+        self.assertEqual(game.shots, 0)
+        self.send_key("space", 100.7)
+        self.assertEqual(game.shots, 1)
+
+    def test_settings_drafts_do_not_disable_keys_after_focusing_the_pet_again(self):
+        w = self.window
+        w._open_settings("reminders")
+        panel = w.settings_window.reminders
+        panel.water_minutes.set("42")
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("橘子投篮 · 三投", 100)
+        self.assertTrue(w._settings_visible())
+        self.assertTrue(w.game_keys.focused())
+        self.assertIn("方向键", w.game_card.detail.cget("text"))
+        game = w.fetch_game
+        self.send_key("Up", 100.1)
+        self.assertTrue(game.basket_aim)
+        position = game.ball_position
+        panel.focus_input(panel.water_minutes)
+        field = panel.inputs[str(panel.water_minutes)][1]
+        field.focus_force()
+        self.root.update()
+        self.send_key("Up", 100.2)
+        self.assertEqual(panel.water_minutes.get(), "43")
+        self.assertEqual(game.ball_position, position)
+        self.root.focus_force()
+        self.root.update()
+        self.send_key("space", 100.3)
+        self.assertEqual(game.basket.shots, 1)
+        self.assertTrue(w.settings_window.dirty)
+        self.assertEqual(panel.water_minutes.get(), "43")
+
+    def test_failed_card_construction_releases_the_window_and_allows_another_game(self):
+        w = self.window
+        for mode in ("basket", "rhythm", "precision"):
+            with self.subTest(mode=mode):
+                children = self.root.winfo_children()
+                with self.assertLogs("lulu_pet.pet_window", level="ERROR"), patch(
+                    "lulu_pet.game_window.forward_overlay_close", side_effect=tk.TclError("display removed")
+                ):
+                    w._begin_fetch(100, mode=mode)
+                self.assertFalse(w.game_busy)
+                self.assertIsNone(w.game_card)
+                self.assertEqual(self.root.winfo_children(), children)
+        w._begin_fetch(101, mode="rhythm")
+        self.assertIsNotNone(w.rhythm_game)
+        self.assertIsNotNone(w.game_card)
+
+    def test_failed_orange_hint_retires_the_game_without_interrupting_tk(self):
+        w = self.window
+        with patch("time.monotonic", return_value=100):
+            w._start_fetch()
+            with self.assertLogs("lulu_pet.pet_window", level="ERROR"), patch.object(
+                GameCard, "show", side_effect=tk.TclError("display removed")
+            ):
+                w._sync_orange_hint(100.1)
+        self.root.update()
+        self.assertIsNone(w.game_card)
+        self.assertFalse(w.game_busy)
+        self.assertFalse(w.toy_window.window.winfo_viewable())
+        self.assertFalse(w.pending_fetch)
+
+    def test_a_failed_hoop_does_not_leave_a_card_or_an_invisible_game(self):
+        w = self.window
+        for function in ("set_passthrough", "overlay_background"):
+            with self.subTest(function=function):
+                children = self.root.winfo_children()
+                with self.assertLogs("lulu_pet.pet_window", level="ERROR"), \
+                        patch("lulu_pet.game_window."+function, side_effect=tk.TclError("display removed")):
+                    w._begin_fetch(100, mode="basket")
+                self.assertFalse(w.game_busy)
+                self.assertIsNone(w.game_card)
+                self.assertIsNone(w.hoop_window)
+                self.assertEqual(self.root.winfo_children(), children)
+
+    def test_click_restores_keys_when_the_active_window_has_lost_native_focus(self):
+        if self.root.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Win32 focus queue")
+        from ctypes import WinDLL, wintypes
+
+        set_focus = WinDLL("user32", use_last_error=True).SetFocus
+        set_focus.argtypes = [wintypes.HWND]
+        set_focus.restype = wintypes.HWND
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("橘子滚准 · 三球", 100)
+        self.send_key("Up", 100.1)
+        self.assertTrue(set_focus(None))
+        self.root.update()
+        self.assertIsNone(self.root.focus_get())
+        self.advance_game(100.2)
+        w = self.window
+        self.assertIn("已保留 5%", w.game_card.detail.cget("text"))
+        with patch("time.monotonic", return_value=100.3):
+            event = self.palm_event(.5, .5)
+            w._on_press(event)
+            w._on_release(event)
+            self.root.update()
+        self.assertTrue(w.game_keys.focused())
+        self.assertIn("↑", w.game_card.detail.cget("text"))
+        self.send_key("Up", 100.4)
+        self.assertAlmostEqual(w.precision_game.power, .10)
+
+    def test_both_rhythm_inputs_refresh_the_prompt_at_phase_changes(self):
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("节奏击掌", 100)
+        w = self.window
+        for method in ("palm", "space"):
+            with self.subTest(method=method):
+                game, card = w.rhythm_game, w.game_card
+                start = game.phase_at
+                hit = self.press_palm if method == "palm" else lambda now: self.send_key("space", now)
+                with patch.object(w, "_opaque_at", return_value=True):
+                    hit(start + 1.85)
+                    self.assertEqual(game.hits, 0)
+                    self.assertIn("轮到你", card.heading.cget("text"))
+                    hit(start + 2)
+                    self.assertEqual(game.hits, 1)
+                    hit(start + 3)
+                self.assertEqual(game.phase, RhythmPhase.MISSED)
+                self.assertIn("没跟上", card.heading.cget("text"))
+                self.assertIsNotNone(card.replay_action)
+                self.send_key("Return", start + 3.01)
+                self.assertEqual(w.rhythm_game.phase, RhythmPhase.DEMO)
+
+    def test_result_buttons_do_not_restart_after_their_deadline(self):
+        for mode in ("precision", "basket", "retry", "rhythm"):
+            with self.subTest(mode=mode):
+                w = self.window
+                if mode == "precision":
+                    self.open_game("橘子滚准 · 三球", 100)
+                    game = w.precision_game
+                    game.phase, game.phase_at = RollPhase.RESULTS, 110
+                    deadline = 110 + game.result_seconds
+                elif mode == "basket":
+                    self.open_game("橘子投篮 · 三投", 100)
+                    w.basket_game.result_until = deadline = 122
+                else:
+                    self.open_game("节奏击掌", 100)
+                    self.advance_game(102)
+                    w.rhythm_game.retry_available = mode == "retry"
+                    deadline = 110 + w.rhythm_game.panel_timeout
+                self.advance_game(110)
+                button = w.game_card.controls.winfo_children()[0]
+                self.assertEqual(button.cget("text"), "再试一次" if mode == "retry" else "再来一局")
+                with patch("time.monotonic", return_value=deadline):
+                    button.invoke()
+                try:
+                    self.assertFalse(w.game_busy)
+                    self.assertIsNone(w.game_card)
+                finally:
+                    w._cancel_fetch(restore=False)
+
+    def test_precision_expires_even_when_the_menu_stops_the_motion_clock(self):
+        self.open_game("橘子滚准 · 三球", 100)
+        w = self.window
+        deadline = 100 + w.precision_game.input_seconds
+        with patch.object(w.menu, "winfo_ismapped", return_value=True):
+            self.advance_game(deadline)
+        self.assertFalse(w.game_busy)
+        self.assertFalse(w.precision_toy.visible)
+        self.assertIsNone(w.game_card)
+
+    def test_basket_deadline_closes_the_toy_and_card_between_motion_ticks(self):
+        w = self.window
+        for action in ("menu", "grab", "release", "lost"):
+            with self.subTest(action=action):
+                with patch("time.monotonic", return_value=100):
+                    w._begin_fetch(100, mode="basket")
+                game, basket = w.fetch_game, w.basket_game
+                point = game.ball_position
+                when = game.deadline
+                if action in ("release", "lost"):
+                    with patch("time.monotonic", return_value=101):
+                        self.assertTrue(w._grab_toy(point))
+                        w._drag_toy(Point(basket.hoop.x, basket.hoop.y - 60))
+                    when = game.hold_deadline
+                with patch("time.monotonic", return_value=when):
+                    if action == "menu":
+                        with patch.object(w.menu, "winfo_ismapped", return_value=True):
+                            w._sync_minigames(when)
+                    elif action == "grab":
+                        self.assertFalse(w._grab_toy(point))
+                    elif action == "lost":
+                        w._abort_toy_drag()
+                    else:
+                        w._release_toy(Point(basket.hoop.x, basket.hoop.y - 60))
+                try:
+                    self.assertEqual(basket.shots, 0)
+                    self.assertIsNone(w.fetch_game)
+                    self.assertIsNone(w.basket_game)
+                    self.assertIsNone(w.game_card)
+                    self.assertFalse(w.toy_window.visible)
+                finally:
+                    w._cancel_fetch(restore=False)
+
+    def test_return_does_not_resurrect_an_expired_rhythm_result(self):
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("节奏击掌", 100)
+        self.advance_game(102)
+        self.advance_game(110)
+        self.assertEqual(self.window.rhythm_game.phase, RhythmPhase.MISSED)
+        self.send_key("Return", 120)
+        self.assertIsNone(self.window.rhythm_game)
+        self.assertIsNone(self.window.game_card)
+        self.assertFalse(self.window.closed)
+
+    def test_game_card_wraps_all_instructions_inside_a_narrow_high_dpi_work_area(self):
+        scaling = self.root.tk.call("tk", "scaling")
+        try:
+            self.root.tk.call("tk", "scaling", 2*96/72)
+            self.check_narrow_game_cards()
+        finally:
+            self.root.tk.call("tk", "scaling", scaling)
+
+    def check_narrow_game_cards(self):
+        for width in (300, 375, 450):
+            with self.subTest(width=width):
+                work = Rect(-width, 0, width, 740)
+                actor = Rect(-width, 460, 200, 208)
+                card = GameCard(self.root, work, actor, stable_layout=True)
+                try:
+                    bounds = None
+                    for heading, detail, buttons in (
+                            ("橘子投篮 · 第 1 / 3 投 · 0 球", "把橘子拖到篮圈上方。\n松手后下落入篮才得分。", (("结束", self.fail),)),
+                            ("这一拍没跟上", "再看一次示范，或结束。\n回车再试一次，Esc 结束。",
+                             (("再试一次", self.fail), ("结束", self.fail))),
+                            ("轮到你 · 0 / 4 拍", "点掌心或按空格，跟上节拍。", (("结束", self.fail),))):
+                        card.show(heading, detail, buttons)
+                        self.root.update()
+                        win = card.window
+                        self.assertLessEqual(win.winfo_x()+win.winfo_width(), work.right)
+                        self.assertGreaterEqual(win.winfo_x(), work.x)
+                        end = card.controls.winfo_children()[-1]
+                        current = win.geometry(), end.winfo_rootx(), end.winfo_rooty(), card.meter.winfo_rooty()
+                        bounds = bounds or current
+                        self.assertEqual(bounds, current)
+                        for label in (card.heading, card.detail):
+                            natural = tk.Label(self.root, text=label.cget("text"), font=label.cget("font"),
+                                               wraplength=label.cget("wraplength"))
+                            self.assertLessEqual(natural.winfo_reqheight(), label.winfo_height()+1)
+                            self.assertLessEqual(natural.winfo_reqwidth(), label.winfo_width()+1)
+                            natural.destroy()
+                        for button in card.controls.winfo_children():
+                            self.assertTrue(button.winfo_viewable())
+                            self.assertLessEqual(button.winfo_reqwidth(), button.winfo_width()+1)
+                finally:
+                    card.close()
+
+    def test_compact_basket_card_keeps_the_target_and_both_result_actions_available(self):
+        scaling = self.root.tk.call("tk", "scaling")
+        self.root.tk.call("tk", "scaling", 2*96/72)
+        work = Rect(-300, -80, 300, 440)
+        target = Rect(-213, 107, 68, 68)
+        card = GameCard(self.root, work, Rect(-292, -25, 284, 310), stable_layout=True)
+        card.targets = (target,)
+        actions = []
+        close = ("结束", lambda: actions.append("exit"))
+        again = ("再来一局", lambda: actions.append("again"))
+        try:
+            previous = None
+            for buttons, hints in (((close,), ("第1投·0分", "方向键+空格")),
+                                   ((), ("第1投·0分", "等噜噜捡回来")),
+                                   ((again, close), ("1/3", "命中"))):
+                card.show("橘子投篮 · 第 1 / 3 投 · 0 球", "拖到篮圈上方松手。\n也可用方向键和空格。",
+                          buttons, compact=hints)
+                self.root.update()
+                self.assertTrue(card.compact)
+                win = card.window
+                bounds = Rect(win.winfo_x(), win.winfo_y(), win.winfo_width(), win.winfo_height())
+                self.assertEqual(work.clamp(Point(bounds.x, bounds.y), bounds.width, bounds.height),
+                                 Point(bounds.x, bounds.y))
+                self.assertTrue(bounds.bottom <= target.y or bounds.y >= target.bottom)
+                for label, text in zip((card.heading, card.detail), hints):
+                    self.assertEqual(label.cget("text"), text)
+                    font = card.title_font if label == card.heading else card.body_font
+                    self.assertGreaterEqual(label.winfo_width(), font.measure(text))
+                    self.assertGreaterEqual(label.winfo_height(), font.metrics("linespace"))
+                if buttons:
+                    end = card.controls.winfo_children()[-1]
+                    current = bounds, end.winfo_rootx(), end.winfo_rooty()
+                    if previous:
+                        self.assertEqual(current, previous)
+                    previous = current
+            self.assertIs(card.replay_action, again[1])
+            for child in card.controls.winfo_children():
+                self.assertGreaterEqual(child.winfo_width(), child.winfo_reqwidth())
+                child.invoke()
+            self.assertEqual(actions, ["again", "exit"])
+        finally:
+            card.close()
+            self.root.tk.call("tk", "scaling", scaling)
 
     def test_mapped_basket_round_uses_real_toy_handlers_and_offers_restart(self):
         self.open_game("橘子投篮 · 三投", 100.0)
@@ -90,9 +564,23 @@ class MinigameWindowTests(unittest.TestCase):
         self.assertIsNone(self.window.fetch_game)
         self.assertFalse(overlay_input_style(card.window) & TRANSPARENT)
         self.assertEqual(card.window.winfo_geometry(), card_geometry)
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=now + 1.5):
+            self.window._advance_state()
+            self.root.after_cancel(self.window.state_job)
+            self.window._show_current_frame()
+        self.assertEqual(self.window.state.mood, PetMood.IDLE)
+        self.assertIn(self.window.source_frame, self.window.frames["idle"])
+        self.assertTrue(self.window.game_busy)
+        with patch("time.monotonic", return_value=now + 1.6):
+            event = self.palm_event(.5, .5)
+            self.window._on_press(event)
+            self.window._on_release(event)
+            self.assertIs(self.window.basket_game, basket)
+            self.assertEqual(basket.score, 2)
         buttons = {button.cget("text"): button for button in card.controls.winfo_children()}
-        with patch("lulu_pet.pet_window.time.monotonic", return_value=now + 1):
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=now + 2):
             buttons["再来一局"].invoke()
+        self.assertAlmostEqual(self.window.state.last_interaction_at, now + 2)
         self.assertEqual(self.window.basket_game.shots, 0)
         self.assertFalse(self.window.pending_fetch)
         self.window._on_close(None)
@@ -108,6 +596,112 @@ class MinigameWindowTests(unittest.TestCase):
         self.assertEqual(game.phase, FetchPhase.READY)
         self.assertEqual(game.ball_position, center)
         self.assertEqual(game.basket.shots, 0)
+
+    def test_basket_arrow_keys_aim_drop_and_recover_without_a_mouse_grab(self):
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("橘子投篮 · 三投", 100)
+        w = self.window
+        game, basket, card = w.fetch_game, w.basket_game, w.game_card
+        self.assertIn("方向键", card.detail.cget("text"))
+        self.send_key("space", 100.01)
+        self.assertEqual(basket.shots, 0)
+        start = game.ball_position
+        self.send_key("Left", 100.02, modifiers=4)
+        self.assertEqual(game.ball_position, start)
+        for _ in range(18):
+            if game.ball_position.y < basket.hoop.y:
+                break
+            self.send_key("Up", 100.1)
+        self.assertIn("对准篮圈", card.detail.cget("text"))
+        for _ in range(32):
+            if game.over_basket:
+                break
+            self.send_key("Right" if game.ball_position.x < basket.hoop.x else "Left", 100.2)
+        self.assertIn("对准了", card.detail.cget("text"))
+        self.assertTrue(game.over_basket)
+        self.assertFalse(w.toy_window.dragging)
+        self.assertIsNone(w.label.grab_current())
+        fruit = w.toy_window.label
+        self.assertLessEqual(abs(fruit.winfo_rootx()+fruit.winfo_width()/2-game.ball_position.x), 1)
+        self.assertLessEqual(abs(fruit.winfo_rooty()+fruit.winfo_height()/2-game.ball_position.y), 1)
+        self.send_key("space", 100.3, release=False)
+        self.assertEqual(game.phase, FetchPhase.FLIGHT)
+        self.assertEqual(basket.shots, 1)
+        self.assertEqual(basket.score, 0)
+        shown_hit = False
+        for tick in range(1, 1000):
+            now = 100.3 + tick/60
+            with patch("time.monotonic", return_value=now):
+                w._advance_fetch(now, 1/60)
+            if basket.hit and not shown_hit:
+                self.assertIn("进球", card.detail.cget("text"))
+                shown_hit = True
+            if game.phase == FetchPhase.READY:
+                break
+        self.assertTrue(shown_hit)
+        self.assertEqual(game.phase, FetchPhase.READY)
+        self.assertEqual(basket.results, (True,))
+        self.assertEqual(game.ball_position, start)
+        self.assertFalse(card.passthrough)
+        self.assertIn("方向键", card.detail.cget("text"))
+        with patch("time.monotonic", return_value=now):
+            self.root.update()
+            w._sync_minigames(now)
+        self.assertTrue(w.game_keys.focused())
+        self.assertFalse(overlay_input_style(card.window) & TRANSPARENT)
+        self.send_key("Down", now+.1)
+        self.send_key("space", now+.2)
+        self.assertEqual(basket.shots, 1, "a held space must not release the next ball")
+        self.send_key("space", now+.3)
+        self.assertEqual(basket.shots, 2)
+        self.send_key("Escape", now+.4)
+        self.assertFalse(w.game_busy)
+
+    def test_basket_aim_survives_focus_loss_and_mouse_takeover(self):
+        self.root.focus_force()
+        self.root.update()
+        self.open_game("橘子投篮 · 三投", 100)
+        w = self.window
+        game, card = w.fetch_game, w.game_card
+        self.send_key("Up", 100.1)
+        prepared = game.ball_position
+        other = tk.Toplevel(self.root)
+        field = tk.Entry(other)
+        field.pack()
+        try:
+            field.focus_force()
+            self.root.update()
+            self.assertIn("位置已保留", card.detail.cget("text"))
+            for key in ("Up", "Down", "Left", "Right", "space"):
+                self.send_key(key, 100.2)
+            self.assertEqual(game.ball_position, prepared)
+            self.assertEqual(game.basket.shots, 0)
+            with patch("time.monotonic", return_value=100.3):
+                press = self.palm_event(.55, .68)
+                w._on_press(press)
+                w._on_release(press)
+                self.root.update()
+            self.assertTrue(w.game_keys.focused())
+            self.assertIs(w.fetch_game, game)
+            with patch("time.monotonic", return_value=100.4):
+                self.assertTrue(w._grab_toy(prepared))
+            self.assertNotIn("方向键", card.detail.cget("text"))
+            self.send_key("Left", 100.5)
+            self.send_key("space", 100.6)
+            self.assertEqual(game.phase, FetchPhase.DRAGGING)
+            self.assertEqual(game.ball_position, prepared)
+            with patch("time.monotonic", return_value=100.7):
+                w._drag_toy(Point(prepared.x-60, prepared.y))
+                w._abort_toy_drag()
+            self.assertEqual(game.phase, FetchPhase.READY)
+            self.assertEqual(game.ball_position, prepared)
+            self.assertIn("方向键", card.detail.cget("text"))
+            self.send_key("space", 100.8)
+            self.assertEqual(game.basket.shots, 1)
+            self.assertTrue(card.passthrough)
+        finally:
+            other.destroy()
 
     def test_pending_basket_shows_what_is_happening_and_can_be_cancelled(self):
         self.window.companion = sleep(self.window.companion, 98.0)
@@ -211,3 +805,114 @@ class MinigameWindowTests(unittest.TestCase):
         self.tick(65)
         self.assertEqual(life.model.pending, ("water", "toilet"))
         self.assertTrue(life.prompt.visible)
+
+    def test_rhythm_card_keeps_controls_in_place_and_restarts_after_retry(self):
+        self.open_game("节奏击掌", 100)
+        self.root.update()
+        card = self.window.game_card
+        game = self.window.rhythm_game
+        def bounds():
+            self.root.update()
+            button = next(b for b in card.controls.winfo_children() if b.cget("text") == "结束")
+            return card.window.geometry(), button.winfo_rootx(), button.winfo_rooty()
+
+        initial = bounds()
+        self.advance_game(100.60)
+        self.assertEqual(card.meter_key, ("progress", 2, (), 0))
+        self.assertEqual(bounds(), initial)
+        self.advance_game(101.25)
+        self.assertEqual(card.meter_key, ("progress", 2, (), 1))
+        self.advance_game(102.1)
+        self.press_palm(102.2)
+        self.assertEqual(card.meter_key, ("progress", 2, (True,), 1))
+        self.assertEqual(bounds(), initial)
+        self.advance_game(103.3)
+        self.assertEqual(game.phase, RhythmPhase.MISSED)
+        self.assertEqual(bounds(), initial)
+        with patch("time.monotonic", return_value=103.4):
+            card.controls.winfo_children()[0].invoke()
+        self.assertFalse(game.retry_available)
+        self.advance_game(106)
+        self.advance_game(115)
+        self.assertEqual(game.phase, RhythmPhase.MISSED)
+        self.assertEqual(bounds(), initial)
+        restart = card.controls.winfo_children()[0]
+        self.assertEqual(restart.cget("text"), "再来一局")
+        with patch("time.monotonic", return_value=115.1):
+            restart.invoke()
+        self.assertIsNot(self.window.rhythm_game, game)
+        self.assertEqual(self.window.rhythm_game.beats, 2)
+        self.assertTrue(self.window.rhythm_game.retry_available)
+        self.assertIs(self.window.game_card, card)
+        self.assertEqual(bounds(), initial)
+
+    def test_capture_loss_while_aiming_restores_the_same_shot_and_score(self):
+        self.open_game("橘子滚准 · 三球", 100)
+        w = self.window
+        game, toy, card = w.precision_game, w.precision_toy, w.game_card
+        lane = game.lane
+        start = lane.start
+        with patch("time.monotonic", return_value=100):
+            self.assertTrue(w._grab_precision(start))
+            w._release_precision(Point(start.x-round(lane.direction*lane.pull_limit*.66), start.y))
+        w._advance_precision(102)
+        w._advance_precision(104)
+        self.root.update()
+        self.assertEqual(game.results, (True,))
+        self.assertTrue(toy.label.winfo_viewable())
+        side = toy.image.width()
+        down = SimpleNamespace(x=side//2, y=side//2, x_root=start.x, y_root=start.y, time=3000)
+        with patch("time.monotonic", return_value=105), patch("lulu_pet.toy_window.native_mouse_state") as sample:
+            sample.return_value = NativeMouseState(start, True, 1, toy.label.winfo_id())
+            toy._press(down)
+            self.assertEqual(game.phase, RollPhase.AIM)
+            w._aim_precision(Point(start.x-round(lane.direction*lane.pull_limit), start.y))
+            self.assertEqual(card.meter_key[0], "power")
+            sample.return_value = NativeMouseState(start, True, 1, None)
+            toy.window.after_cancel(toy._drag_job)
+            toy._poll_drag(toy._gesture)
+            toy._release(SimpleNamespace(x_root=start.x-60, y_root=start.y, time=3100))
+        self.assertIs(w.precision_game, game)
+        self.assertEqual(game.phase, RollPhase.READY)
+        self.assertEqual((game.shots, game.score, game.ball_position), (1, 1, start))
+        self.assertEqual(card.meter_key, ("progress", 3, (True,), 1))
+        self.assertTrue(toy.visible)
+        with patch("time.monotonic", return_value=106):
+            self.assertTrue(w._grab_precision(start))
+            w._cancel_fetch(restore=False)
+        self.assertFalse(w.game_busy)
+
+    def test_precision_pull_meter_tracks_actual_drag_and_each_shot(self):
+        self.open_game("橘子滚准 · 三球", 100)
+        self.root.update()
+        w, game, card = self.window, self.window.precision_game, self.window.game_card
+        initial = card.window.geometry()
+        lane = game.lane
+        now = 100
+        for i, (power, text) in enumerate(((.05, "再松手"), (.25, "没滚够远"), (1, "滚过"), (.77, "得一分"))):
+            start = game.ball_position
+            end = Point(start.x-round(lane.direction * lane.pull_limit * power), start.y)
+            with patch("time.monotonic", return_value=now):
+                self.assertTrue(w._grab_precision(start))
+                w._aim_precision(end)
+                self.assertEqual(card.meter_key, ("power", game.power, game.minimum_pull/lane.pull_limit))
+                self.assertIn("白线", card.detail.cget("text"))
+                self.assertEqual(len(card.meter.find_all()), 3)
+                w._release_precision(end)
+            self.assertEqual(game.shots, i)
+            if i:
+                self.assertEqual(len(game.results), i-1)
+                self.assertEqual(card.meter_key[3], i-1)
+            now += 2
+            w._advance_precision(now)
+            self.root.update()
+            self.assertIn(text, card.detail.cget("text"))
+            self.assertEqual(card.window.geometry(), initial)
+            self.assertEqual(len(game.results), i)
+            now += 2
+            w._advance_precision(now)
+        self.assertEqual(game.results, (False, False, True))
+        self.assertEqual(card.meter_key, ("progress", 3, game.results, None))
+        self.assertEqual(game.score, 1)
+        self.assertFalse(w.precision_toy.visible)
+        self.assertFalse(w.roll_target_window.window.winfo_viewable())

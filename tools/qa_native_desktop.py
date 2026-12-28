@@ -17,6 +17,7 @@ from PIL import ImageGrab
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from lulu_pet.preferences import load_preferences
+from lulu_pet.version import QA_WINDOW_TITLE
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -206,6 +207,24 @@ def wait_action(path, action, timeout):
     raise TimeoutError(f"Action {action!r} was not observed in the real EXE diagnostics")
 
 
+def completed_drag_capture(inputs):
+    """A tap or a release from a later gesture cannot witness a completed drag."""
+    pressed = held = False
+    for item in inputs:
+        event = item.get("event")
+        if event == "4":
+            pressed, held = True, False
+        elif pressed and event == "6" and item.get("dragging") is True:
+            held |= item.get("grabbed") is True or item.get("native_capture") is True
+        elif event == "5":
+            if (held and item.get("outcome") == "released"
+                    and item.get("dragging") is False and item.get("grabbed") is False
+                    and item.get("native_capture") is False):
+                return True
+            pressed = held = False
+    return False
+
+
 def reactions(exe, work, work_mode=False):
     work.mkdir(parents=True)
     diagnostic = work / "runtime.json"
@@ -221,11 +240,11 @@ def reactions(exe, work, work_mode=False):
             if time.monotonic() > deadline:
                 raise TimeoutError("QA window did not become ready")
             time.sleep(0.1)
-        pet = target_window(process, exe, "Lulu V3 QA")
+        pet = target_window(process, exe, QA_WINDOW_TITLE)
         if not user32.SetWindowPos(pet["hwnd"], 0, 500, 120, 0, 0, 0x0015):
             raise RuntimeError("Could not move the QA window away from the formal pet")
         time.sleep(0.3)
-        pet = target_window(process, exe, "Lulu V3 QA")
+        pet = target_window(process, exe, QA_WINDOW_TITLE)
         x, y, width, height = client_origin(pet)
         point = lambda nx, ny: (round(x + nx * width), round(y + ny * height))
         capture(work / "initial.png", pet["rect"])
@@ -234,7 +253,7 @@ def reactions(exe, work, work_mode=False):
         click(*pouch)
         events.append({"native": "pouch click", "point": pouch})
         wait_action(diagnostic, "proud_orange", 8)
-        pet = target_window(process, exe, "Lulu V3 QA")
+        pet = target_window(process, exe, QA_WINDOW_TITLE)
         capture(work / "proud.png", pet["rect"])
         time.sleep(0.15)
         capture(work / "proud-02.png", pet["rect"])
@@ -252,7 +271,7 @@ def reactions(exe, work, work_mode=False):
         events.append({"native": "two gentle head strokes and release", "point": head})
         wait_action(diagnostic, "happy_wiggle", 5)
         time.sleep(1.1)
-        pet = target_window(process, exe, "Lulu V3 QA")
+        pet = target_window(process, exe, QA_WINDOW_TITLE)
         for index in range(8):
             capture(work / ("happy.png" if index == 0 else f"happy-{index + 1:02d}.png"), pet["rect"])
             time.sleep(0.05)
@@ -268,7 +287,7 @@ def reactions(exe, work, work_mode=False):
         release((head[0] - 9, head[1]))
         events.append({"native": "six gentle head strokes and release", "point": head})
         wait_action(diagnostic, "shy_glance", 5)
-        pet = target_window(process, exe, "Lulu V3 QA")
+        pet = target_window(process, exe, QA_WINDOW_TITLE)
         capture(work / "shy.png", pet["rect"])
         time.sleep(0.15)
         capture(work / "shy-02.png", pet["rect"])
@@ -291,7 +310,6 @@ def reactions(exe, work, work_mode=False):
         actions = [state.get("action") for state in states]
         inputs = data.get("qa_inputs", [])
         positions = [item.get("position") for item in inputs]
-        grabbed = [item.get("grabbed") for item in inputs]
         checks = {
             "work_mode_active": not work_mode or bool(states) and all(state.get("work_mode") for state in states),
             "immediate_manual_feedback": not work_mode or "cuddle" not in actions,
@@ -301,7 +319,7 @@ def reactions(exe, work, work_mode=False):
             "shy_observed": "shy_glance" in actions,
             "native_press_motion_release": all(any(item.get("event") == event for item in inputs)
                                                 for event in ("4", "6", "5")),
-            "drag_grabbed_and_released": True in grabbed and False in grabbed,
+            "drag_grabbed_and_released": completed_drag_capture(inputs),
             "window_moved": len(set(map(tuple, positions))) > 1,
             "screen_captures": all((work / name).is_file() for name in
                                    ("initial.png", "happy.png", "proud.png", "shy.png", "drag-interrupt.png", "after-drag.png")),

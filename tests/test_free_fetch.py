@@ -4,8 +4,10 @@ from pathlib import Path
 
 from PIL import Image, ImageChops
 
+from lulu_pet.clip_library import ClipLibrary
 from lulu_pet.displays import Rect
-from lulu_pet.fetch_game import Bounds, FetchGame, FetchPhase, MAX_RUN_SPEED
+from lulu_pet.fetch_game import Bounds, FetchGame, FetchPhase, MAX_RECOVERY_SECONDS, MAX_RUN_SPEED
+from lulu_pet.minigames import BasketGame, Hoop
 from lulu_pet.movement import Motion, Point, ease_toward
 
 
@@ -80,6 +82,87 @@ class FreeFetchTests(unittest.TestCase):
                 for y_direction in (-1, 1):
                     with self.subTest(area=area, scale=scale, x=x_direction, y=y_direction):
                         self.assert_corner_recovery(area, scale, offset, width, height, x_direction, y_direction)
+
+    def recovery_tracks(self):
+        clips = ClipLibrary(ASSETS / "clips", cache_limit=2, compact=True)
+        self.addCleanup(clips.close)
+        recovery = {name: clips.specs["recovery-"+name]["ball_centres"] for name in ("pickup", "offer")}
+        recovery["contact"] = clips.specs["recovery-pickup"]["contact_frame"]
+        return recovery
+
+    def track_recovery(self, game, release, dt):
+        motion = Motion(game.origin.x, game.origin.y)
+        phases = {}
+        for step in range(1, int(MAX_RECOVERY_SECONDS/dt)+2):
+            pet = Point(round(motion.x), round(motion.y))
+            previous = game.phase
+            game.advance(release + step*dt, pet)
+            if game.phase in (FetchPhase.READY, FetchPhase.DONE):
+                break
+            if game.phase != previous:
+                phases[game.phase] = game.ball_position
+                self.assertLessEqual(game.deadline-release, MAX_RECOVERY_SECONDS)
+                if game.phase in (FetchPhase.PICKUP, FetchPhase.CARRY):
+                    motion = Motion(pet.x, pet.y)
+            if game.phase in (FetchPhase.CHASE, FetchPhase.CARRY):
+                motion = game.move_pet(motion, dt)
+                self.assertLessEqual(hypot(motion.vx, motion.vy), MAX_RUN_SPEED + 1e-9)
+        self.assertIn(FetchPhase.DELIVER, phases)
+        return phases
+
+    def test_a_diagonal_throw_uses_the_actual_pickup_for_the_return_budget(self):
+        recovery = self.recovery_tracks()
+        for area, scale, origin, drag, release, hit in (
+            (Rect(0, 0, 1080, 1880), .6, Point(216, 1160), Point(147, 872), Point(186, 842), False),
+            (Rect(0, 0, 3840, 2120), 1, Point(845, 844), Point(599, 920), Point(679, 860), True),
+        ):
+            for dt in (.033, 1/30, 1/60):
+                with self.subTest(area=area, dt=dt):
+                    basket = BasketGame(Hoop.on_display(area, origin, scale))
+                    game = FetchGame(origin, Bounds.for_work_area(area, scale), 0, offered=True, scale=scale,
+                                     pet_area=area, basket=basket, recovery=recovery)
+                    game.grab(1.5, game.ball_position)
+                    game.drag(1.9, drag)
+                    game.release(2, release)
+                    phases = self.track_recovery(game, 2, dt)
+                    self.assertGreater(abs(phases[FetchPhase.CHASE].x-phases[FetchPhase.PICKUP].x), 250)
+                    self.assertEqual(game.phase, FetchPhase.READY)
+                    self.assertEqual(basket.results, (hit,))
+
+    def test_a_chase_started_in_midair_still_recovers_the_orange_on_a_tall_screen(self):
+        recovery = self.recovery_tracks()
+        for width, height, scale, mode in (
+            (1080, 1880, .6, "keyboard"), (3840, 2120, .6, "throw"),
+            (1440, 2520, .8, "fetch"), (2160, 3800, 1.2, "keyboard"),
+        ):
+            with self.subTest(size=(width, height), mode=mode):
+                area = Rect(-width, -260, width, height)
+                origin = Point(area.x+70, area.y)
+                hoop = Hoop.on_display(area, origin, scale)
+                basket = None if mode == "fetch" else BasketGame(hoop)
+                game = FetchGame(origin, Bounds.for_work_area(area, scale), 0, offered=True, scale=scale,
+                                 pet_area=area, basket=basket, recovery=recovery)
+                if mode == "keyboard":
+                    for n in range(30):
+                        if game.over_basket:
+                            break
+                        game.aim_basket(.05*n, 1, 0)
+                    self.assertTrue(game.over_basket)
+                    self.assertTrue(game.drop_basket(2))
+                else:
+                    game.grab(1, game.ball_position)
+                    target = game.ball_position
+                    if basket:
+                        game.drag(1.9, Point(hoop.x, hoop.y+10))
+                        target = Point(hoop.x, hoop.y-40)
+                    game.release(2, target)
+                phases = self.track_recovery(game, 2, 1/30)
+                self.assertLess(phases[FetchPhase.CHASE].y, area.bottom-50)
+                if basket:
+                    self.assertEqual(basket.results, (True,))
+                    self.assertEqual(game.phase, FetchPhase.READY)
+                else:
+                    self.assertTrue(game.success)
 
     def assert_corner_recovery(self, area, scale, offset, width, height, x_direction, y_direction):
         origin = Point(area.right - width if x_direction < 0 else area.x,

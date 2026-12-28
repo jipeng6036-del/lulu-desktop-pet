@@ -37,6 +37,7 @@ class PetWindowInteractionTests(unittest.TestCase):
         self.window.bond = Bond()
         self.window.bond_awards = {}
         self.window.fetch_game = None
+        self.window.basket_game = None
         self.window.pending_fetch = False
         self.window.motion_feel = MotionFeel(100)
         self.window.touch_feel = TouchFeel(100)
@@ -48,6 +49,7 @@ class PetWindowInteractionTests(unittest.TestCase):
         self.window.render_scale=1.0
         self.window.confine_screen=True
         self.window.closed=False
+        self.window.state_job = "after#1"
         self.window.observation=False
         self.window.hidden = False
         self.window.paused_at = None
@@ -106,6 +108,8 @@ class PetWindowInteractionTests(unittest.TestCase):
             self.window._advance_state()
         self.assertEqual(self.window.state.mood, PetMood.IDLE)
         self.window.root.geometry.assert_not_called()
+        self.window.root.after.assert_called_once()
+        self.assertIs(self.window.state_job, self.window.root.after.return_value)
 
     def test_a_chase_that_cannot_catch_mouse_returns_home(self):
         self.window.state = start_chase(

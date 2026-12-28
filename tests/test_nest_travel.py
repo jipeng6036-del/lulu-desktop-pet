@@ -32,6 +32,11 @@ class NestTravelTests(unittest.TestCase):
     def tearDown(self):
         self.window.close()
 
+    def center_press(self, y):
+        label = self.window.label
+        return SimpleNamespace(x_root=label.winfo_rootx() + label.winfo_width() // 2,
+                               y_root=label.winfo_rooty() + round(y * label.winfo_height() / 208))
+
     def tick(self, now):
         with patch("lulu_pet.pet_window.time.monotonic", return_value=now):
             self.window._advance_state()
@@ -80,8 +85,7 @@ class NestTravelTests(unittest.TestCase):
             self.window._rest_from_menu()
         self.tick(100.1)
         position = self.root.winfo_x(), self.root.winfo_y()
-        event = SimpleNamespace(x_root=self.window.label.winfo_rootx() + 96,
-                                y_root=self.window.label.winfo_rooty() + 65)
+        event = self.center_press(65)
         with patch("lulu_pet.pet_window.time.monotonic", return_value=100.2):
             self.window._on_press(event)
         self.assertIsNone(self.window.nest_phase)
@@ -118,8 +122,7 @@ class NestTravelTests(unittest.TestCase):
         window.nest_return_position = window.home_position
         window.companion = begin(window.companion, Action.WAVE, 100)
         position = (self.root.winfo_x(), self.root.winfo_y())
-        event = SimpleNamespace(x_root=window.label.winfo_rootx() + 96,
-                                y_root=window.label.winfo_rooty() + 75)
+        event = self.center_press(75)
         with patch("lulu_pet.pet_window.time.monotonic", return_value=100.35):
             window._show_current_frame()
             self.assertEqual(window.animator.dense_token[0], "friendly-wave")
@@ -148,8 +151,7 @@ class NestTravelTests(unittest.TestCase):
                 self.window.companion = sleep(self.window.companion, 100, 20)
                 with patch("lulu_pet.pet_window.time.monotonic", return_value=101):
                     self.window._show_current_frame()
-                    event = SimpleNamespace(x_root=self.window.label.winfo_rootx() + 96,
-                                            y_root=self.window.label.winfo_rooty() + y)
+                    event = self.center_press(y)
                     self.window._on_press(event)
                     self.window._on_release(event)
                 self.assertEqual(self.window.companion.action, Action.WAKE)
@@ -160,8 +162,7 @@ class NestTravelTests(unittest.TestCase):
         self.window.companion = sleep(self.window.companion, 100, 20)
         with patch("lulu_pet.pet_window.time.monotonic", return_value=101):
             self.window._show_current_frame()
-            event = SimpleNamespace(x_root=self.window.label.winfo_rootx() + 96,
-                                    y_root=self.window.label.winfo_rooty() + 110)
+            event = self.center_press(110)
             self.window._on_press(event)
         moved = SimpleNamespace(x_root=event.x_root - 70, y_root=event.y_root - 30)
         with patch("lulu_pet.pet_window.time.monotonic", return_value=101.05):
@@ -211,7 +212,8 @@ class NestTravelTests(unittest.TestCase):
             self.window._apply_desktop_options(60, self.window.display_id, True, False)
         self.assertIsNone(self.window.nest_phase)
         self.assertIsNone(self.window.return_target)
-        self.assertEqual(self.window.nest_window.image.width(), 96)
+        display = self.window.region.display(self.window.display_id)
+        self.assertEqual(self.window.nest_window.image.width(), round(160 * display.render_scale(60)))
 
 
 class CompanionRhythmTests(unittest.TestCase):

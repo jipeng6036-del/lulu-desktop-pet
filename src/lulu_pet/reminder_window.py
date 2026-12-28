@@ -1,15 +1,21 @@
 """Nonmodal life reminders with independently actionable rows."""
 
 from dataclasses import dataclass
+import logging
 import os
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
 
-from lulu_pet.clip_library import ClipLibrary
 from lulu_pet.movement import Point
-from lulu_pet.reminder_surface import INK, PAPER, SHELL, ImageTk, PillButton, RoundedSurface, illustration, round_window
-from lulu_pet.window_styles import MACOS, UI_FONT, own_overlay_window, set_noactivate, set_tool_window
+from lulu_pet.reminder_surface import (
+    INK, PAPER, SHELL, ImageTk, PillButton, RoundedSurface, RowClicks, illustration, round_window,
+)
+from lulu_pet.window_styles import (
+    MACOS, UI_FONT, bind_escape, bind_form_repeats, own_overlay_window, set_noactivate, set_tool_window,
+)
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -56,20 +62,34 @@ def reminder_label(kind, private=False, variant=0):
 
 class ReminderWindow:
     def __init__(self, root, on_response, standard=False, title="噜噜生活提醒",
-                 display_size="prominent", display_position="top_center", asset_root=None):
+                 display_size="prominent", display_position="top_center", asset_root=None, on_dismiss=None):
         self.root, self.on_response = root, on_response
+        self.on_dismiss = on_dismiss
         self.standard = standard
         self.display_size = display_size
         self.display_position = display_position
         self.banner = display_position == "top_center" and display_size == "large"
-        self.clips = ClipLibrary(asset_root/"clips") if asset_root else None
+        self.clips = None
+        if asset_root and ImageTk is not None:
+            from lulu_pet.clip_library import ClipLibrary
+
+            self.clips = ClipLibrary(asset_root/"clips")
         self.illustrations, self.illustration_widgets = {}, {}
         self.window = tk.Toplevel(root)
+        try:
+            self._build(title)
+        except (OSError, tk.TclError):
+            self.window.destroy()
+            if self.clips is not None:
+                self.clips.close()
+            raise
+
+    def _build(self, title):
         self.window.withdraw()
         self.window.title(title)
-        self.window.overrideredirect(not standard)
+        self.window.overrideredirect(not self.standard)
         self.window.attributes("-topmost", True)
-        set_tool_window(self.window, not standard)
+        set_tool_window(self.window, not self.standard)
         self.window.resizable(False, False)
         self.rim = 2
         self.shell = RoundedSurface(self.window, 23, fill=SHELL)
@@ -91,27 +111,55 @@ class ReminderWindow:
         self.snooze_buttons, self.snooze_rows = {}, {}
         self.open_snooze = self.leave_job = None
         self.key = None
+        self._return_held = False
         self.visible = self.closed = False
         self.geometry = None
         self.region = self.measurement = None
+        self.region_job = None
+        self.region_retry_ms = 250
         self.frame_padding = (0, 0)
         self.window.protocol("WM_DELETE_WINDOW", self.dismiss)
         self.window.bind("<Configure>", self._round_borderless)
+        self.window.bind("<Map>", self._round_borderless)
         self.window.bind("<Leave>", self._mouse_leave)
         self.window.bind("<Enter>", self._mouse_enter)
         self.window.bind("<ButtonPress-1>", lambda event: self._mouse_press(event.widget))
+        bind_form_repeats(self.window)
         if self.standard:
-            self.window.bind("<Escape>", self._escape)
+            bind_escape(self.root, self.window, self._escape)
             self.window.bind("<Return>", self._accept_primary)
             self.window.bind("<KP_Enter>", self._accept_primary)
+            self.window.bind("<KeyRelease-Return>", self._release_return)
+            self.window.bind("<KeyRelease-KP_Enter>", self._release_return)
+            self.window.bind("<KeyRelease-space>", self._release_space)
+            self.window.bind("<FocusOut>", self._focus_out, add="+")
             self.window.bind("<Prior>", lambda event: self._scroll_pages(-1))
             self.window.bind("<Next>", lambda event: self._scroll_pages(1))
 
     def _accept_primary(self, event):
         if self.visible and self.key:
+            if self._return_held:
+                return "break"
+            self._return_held = True
             command = event.widget if isinstance(event.widget, PillButton) else self.buttons[self.key[0][0], "done"]
             command.invoke()
             return "break"
+
+    def _release_return(self, _event):
+        self._return_held = False
+
+    def _release_space(self, _event):
+        if self.key is not None:
+            self._clicks.space_owner = None
+
+    def _focus_out(self, event):
+        # A row being replaced also generates FocusOut. Only disarm when
+        # the user leaves the window and key-up could go to another app.
+        if event.widget is self.window:
+            focus = str(self.window.tk.call("focus"))
+            if focus != str(self.window) and not focus.startswith(str(self.window)+"."):
+                self._return_held = False
+                self._release_space(event)
 
     def _escape(self, _event):
         if self.open_snooze:
@@ -124,11 +172,18 @@ class ReminderWindow:
         if self.closed or not self.visible or self.key is None:
             return
         kinds, token, *_ = self.key
+        if self.on_dismiss:
+            self.on_dismiss(kinds, token)
+            return
         for kind in kinds:
+            if self.closed:
+                return
             self.on_response(kind, "skip", token)
         self.hide()
 
     def _illustration(self, kind, size, tint, accent):
+        if ImageTk is None:
+            return None
         clip_name = KIND_CONTENT[kind][4]
         frame = self.clips.frame(clip_name, 0) if self.clips and clip_name else None
         if frame is None and kind == "look_far" and self.clips:
@@ -172,7 +227,8 @@ class ReminderWindow:
         font = self.done_font if role == "primary" else self.button_font
         command = (lambda: self._toggle_snooze(kind)) if response == "expand" else (
             lambda: self._respond(kind, response, token))
-        button = PillButton(parent, text, font, role, accent, tint, px, self.standard, command)
+        button = PillButton(parent, text, font, role, accent, tint, px, self.standard, command,
+                            kind=kind, response=response, clicks=self._clicks)
         button.bind("<FocusIn>", lambda event: self._control_focused(kind, event.widget), add=True)
         if response == "expand":
             self.snooze_buttons[kind] = button
@@ -192,16 +248,19 @@ class ReminderWindow:
             self._close_snooze()
             return
         self._close_snooze(relayout=False)
-        self.open_snooze = kind
-        row, gap = self.snooze_rows[kind]
-        row.pack(anchor="w", pady=(gap, 0))
-        self.snooze_buttons[kind].configure(text="稍后 ▴")
+        self._expand_snooze(kind)
         self._measure()
         self.window.update_idletasks()
         if self.key[0][0] == kind:
             self.canvas.yview_moveto(0)
         else:
-            self._reveal(row)
+            self._reveal(self.snooze_rows[kind][0])
+
+    def _expand_snooze(self, kind):
+        self.open_snooze = kind
+        row, gap = self.snooze_rows[kind]
+        row.pack(anchor="w", pady=(gap, 0))
+        self.snooze_buttons[kind].configure(text="稍后 ▴")
 
     def _close_snooze(self, *, relayout=True, restore_focus=False):
         self._mouse_enter(None)
@@ -237,18 +296,47 @@ class ReminderWindow:
 
             def close():
                 self.leave_job = None
+                if self.standard and self.open_snooze:
+                    row, _ = self.snooze_rows[self.open_snooze]
+                    if self.window.focus_get() in row.winfo_children():
+                        # Moving the pointer away must not dismiss the
+                        # duration a keyboard user is still choosing.
+                        return
                 self._close_snooze(restore_focus=True)
 
             self.leave_job = self.window.after(160, close)
 
-    def _round_borderless(self, event):
-        if self.standard or os.name != "nt" or event.widget is not self.window or self.key is None:
+    def _round_borderless(self, event=None):
+        if (self.standard or os.name != "nt" or self.key is None or self.closed
+                or self.region_job is not None or event is not None and event.widget is not self.window):
             return
-        radius = min(round(23*self.key[-1]), event.width//2, event.height//2)
-        region = event.width, event.height, radius
+        width, height = self.window.winfo_width(), self.window.winfo_height()
+        radius = min(round(23*self.key[-1]), width//2, height//2)
+        region = width, height, radius
         if radius and region != self.region:
             self.region = region
-            round_window(self.window, *region)
+            try:
+                round_window(self.window, *region)
+            except (OSError, tk.TclError) as error:
+                # Configure runs outside show(). A stale region can clip all
+                # new rows, so retry even when Windows sends no more resizes.
+                self.region = None
+                self.region_job = self.window.after(self.region_retry_ms, self._retry_region)
+                self.region_retry_ms = min(2000, 2*self.region_retry_ms)
+                LOGGER.warning("Will retry the reminder's window region: %s", error)
+            else:
+                self.region_retry_ms = 250
+
+    def _retry_region(self):
+        self.region_job = None
+        if self.visible:
+            self._round_borderless()
+
+    def _cancel_region_retry(self):
+        if self.region_job is not None:
+            self.window.after_cancel(self.region_job)
+            self.region_job = None
+        self.region_retry_ms = 250
 
     def _build_row(self, kind, token, private, snooze, layout, width, scale):
         def px(value):
@@ -298,10 +386,10 @@ class ReminderWindow:
         if snooze:
             options = RoundedSurface(actions, px(14), outside=PAPER, fill="#f1f3f5")
             choices = [self._action(options, kind, token, text, response, accent, tint, px)
-                       for text, response in SNOOZE_ACTIONS]
+                       for text, response in snooze]
             for index, button in enumerate(choices):
                 button.pack(side="left", padx=(gap, gap if index == len(choices)-1 else 0), pady=gap)
-            actions_width = max(actions_width, sum(button.width for button in choices)+4*gap)
+            actions_width = max(actions_width, sum(button.width for button in choices)+(len(choices)+1)*gap)
             self.snooze_rows[kind] = options, gap
 
         art_width = art_size+art_gap if image is not None else 0
@@ -320,7 +408,7 @@ class ReminderWindow:
         else:
             actions.grid(row=1, column=0, columnspan=2, sticky="w", pady=(gap, 0))
 
-    def show(self, kinds, token, area, private=False, *, no_snooze=()):
+    def show(self, kinds, token, area, private=False, *, no_snooze=(), snooze_choices=None):
         if self.closed:
             return
         if not kinds:
@@ -333,7 +421,11 @@ class ReminderWindow:
             else:
                 self._read_frame_padding()
 
-        self._layout(kinds, token, area, private, no_snooze)
+        allowed = snooze_choices or {}
+        actions = tuple(() if kind in no_snooze else tuple(
+            item for item in SNOOZE_ACTIONS if kind not in allowed or item[1] in allowed[kind]
+        ) for kind in kinds)
+        self._layout(kinds, token, area, private, actions)
         if not self.visible:
             self.canvas.yview_moveto(0)
             self.window.deiconify()
@@ -341,7 +433,7 @@ class ReminderWindow:
             if self.standard:
                 self.window.update_idletasks()
                 if self._read_frame_padding():
-                    self._layout(kinds, token, area, private, no_snooze)
+                    self._layout(kinds, token, area, private, actions)
 
     def _read_frame_padding(self):
         padding = (max(0, self.window.winfo_rootx()-self.window.winfo_x()),
@@ -350,7 +442,21 @@ class ReminderWindow:
         self.frame_padding = padding
         return changed
 
-    def _layout(self, kinds, token, area, private, no_snooze):
+    def _next_focus(self, kinds):
+        if not self.standard or not self.visible:
+            return None
+        current = self.window.focus_get()
+        if not isinstance(current, PillButton) or current.winfo_toplevel() is not self.window:
+            return None
+        if current.kind in kinds and tuple(kinds) != self.key[0]:
+            # An external change to other rows starts at the new first item.
+            # Only hand off an action when its own row was just answered.
+            return None
+        index = self.key[0].index(current.kind)
+        kind = current.kind if current.kind in kinds else kinds[min(index, len(kinds)-1)]
+        return kind, current.response, current.key_down
+
+    def _layout(self, kinds, token, area, private, actions):
         layout = LAYOUTS[self.display_size]
         scale = max(1.0, float(self.window.tk.call("tk", "scaling"))/(96/72))
         border, caption = self.frame_padding
@@ -360,9 +466,17 @@ class ReminderWindow:
         scroll_width = self.scrollbar.winfo_reqwidth()
         client_width = max(1, width-2*self.rim)
         row_width = max(1, client_width-(scroll_width if len(kinds) > 1 else 0))
-        key = tuple(kinds), token, private, tuple(no_snooze), row_width, scale
+        key = tuple(kinds), token, private, actions, row_width, scale
         changed = key != self.key
         if changed:
+            if self.key is None or self.key[1] != token or not self.visible:
+                self._clicks = RowClicks()
+                focus = None
+            else:
+                focus = self._next_focus(kinds)
+            # A delay may stop fitting before midnight during this prompt.
+            # Keep the other choices open without extending the offer.
+            expanded = self.open_snooze if self.key and self.key[:3] == key[:3] and self.key[3] != actions else None
             self.shell.radius = round(23*scale)
             self._close_snooze(relayout=False)
             for widget in self.frame.winfo_children():
@@ -377,8 +491,10 @@ class ReminderWindow:
             self.text_font.configure(size=min(layout.message, 10 if dense else 12) if narrow else layout.message)
             self.button_font.configure(size=min(layout.action, 9 if dense else 11) if narrow else layout.action)
             self.done_font.configure(size=self.button_font.cget("size"))
-            for kind in kinds:
-                self._build_row(kind, token, private, kind not in no_snooze, layout, row_width, scale)
+            for kind, choices in zip(kinds, actions):
+                self._build_row(kind, token, private, choices, layout, row_width, scale)
+            if expanded in self.snooze_rows:
+                self._expand_snooze(expanded)
             tk.Frame(self.frame, height=round((4 if dense else 7 if not self.banner else 13)*scale),
                      background=SHELL).pack(fill="x")
             self.key = key
@@ -390,6 +506,22 @@ class ReminderWindow:
             self._place(area, width, self.window.winfo_height())
         if changed:
             self.canvas.yview_moveto(0)
+            if focus is not None:
+                kind, response, space_down = focus
+                available = kind == self.open_snooze or response in ("done", "skip")
+                button = self.buttons.get((kind, response)) if available else None
+                if button is None:
+                    button = self.snooze_buttons.get(kind, self.buttons[kind, "skip"])
+                self.window.update_idletasks()
+                button.focus_set()
+                # Only the original row and action can receive a held Space.
+                # A replacement under focus must ignore repeats until key-up.
+                if space_down:
+                    button.restore_space_press()
+                self._reveal(self.cards[kind])
+                self._reveal(button)
+            elif self.open_snooze:
+                self._reveal(self.snooze_rows[self.open_snooze][0])
 
     def _measure(self):
         area, width, row_width, border, caption = self.measurement
@@ -436,6 +568,10 @@ class ReminderWindow:
 
     def hide(self):
         if not self.closed:
+            self._cancel_region_retry()
+            self._return_held = False
+            if self.key is not None:
+                self._clicks.last = None
             self._close_snooze(relayout=False)
             for button in (*self.buttons.values(), *self.snooze_buttons.values()):
                 button.cancel()
@@ -443,9 +579,19 @@ class ReminderWindow:
             self.window.withdraw()
             self.visible = False
 
-    def close(self):
+    def close(self, *, defer_destroy=False):
         if not self.closed:
+            self._cancel_region_retry()
             self._mouse_enter(None)
-            self.window.destroy()
             self.closed = True
             self.visible = False
+            # A preview owns this window and supplies its bound response
+            # method. Break that cycle before releasing the window's images.
+            self.on_response = self.on_dismiss = None
+            if defer_destroy:
+                self.window.withdraw()
+                self.root.after_idle(self.window.destroy)
+            else:
+                self.window.destroy()
+            if self.clips is not None:
+                self.clips.close()

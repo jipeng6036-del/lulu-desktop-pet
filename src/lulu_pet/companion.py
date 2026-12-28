@@ -229,6 +229,10 @@ class Companion:
     peek_from_belly: bool = False
     release_duration: float = DURATIONS[Action.RELEASE]
 
+    @property
+    def meal_in_progress(self) -> bool:
+        return self.action == Action.FEED or self.action == Action.WAKE and self.wake_into == Action.FEED
+
     @classmethod
     def new(cls, now: float) -> Companion:
         return cls(started_at=now, next_habit_at=now + HABIT_INTERVAL, next_story_at=now + STORY_IDLE_DELAY)
@@ -249,7 +253,7 @@ def wake(state: Companion, now: float, into: Action = Action.NONE) -> Companion:
 
 
 def touch_head(state: Companion, now: float, held: bool = True) -> Companion:
-    if state.action == Action.FEED:
+    if state.meal_in_progress:
         return state
     if state.action == Action.WAKE:
         return replace(state, wake_into=Action.PET, touching_head=held)
@@ -275,7 +279,7 @@ def stroke_head(state: Companion, now: float) -> Companion:
 
 
 def boop(state: Companion, now: float) -> Companion:
-    if state.action in {Action.FEED, Action.BOOP}:
+    if state.meal_in_progress or state.action == Action.BOOP:
         return state
     if state.action == Action.SLEEP:
         return wake(state, now, Action.BOOP)
@@ -284,7 +288,16 @@ def boop(state: Companion, now: float) -> Companion:
     return begin(state, Action.BOOP, now)
 
 
-def release_head(state: Companion, now: float, *, work_mode: bool = False) -> Companion:
+def release_head(state: Companion, now: float, *, work_mode: bool = False,
+                 cancelled_press_at: float | None = None) -> Companion:
+    if cancelled_press_at is not None:
+        clicks = state.head_clicks
+        if clicks and clicks[-1] == cancelled_press_at:
+            clicks = clicks[:-1]
+        state = replace(state, touching_head=False, head_clicks=clicks, strokes=0)
+        if state.action == Action.WAKE and state.wake_into == Action.PET:
+            return replace(state, wake_into=Action.NONE)
+        return begin(state, Action.RELEASE, now) if state.action == Action.PET else state
     if state.action == Action.WAKE:
         next_action = Action.RELEASE if state.wake_into == Action.PET else state.wake_into
         return replace(state, touching_head=False, wake_into=next_action)
@@ -322,14 +335,12 @@ def sleep(state: Companion, now: float, seconds: float | None = None) -> Compani
 
 
 def highfive(state: Companion, now: float) -> Companion:
-    if state.action in {Action.HIGHFIVE, Action.CONTACT}:
+    if state.meal_in_progress or state.action in {Action.HIGHFIVE, Action.CONTACT}:
         return state
     if state.action == Action.WAKE:
         return replace(state, wake_into=Action.HIGHFIVE)
     if state.action == Action.SLEEP:
         return wake(state, now, Action.HIGHFIVE)
-    if state.action == Action.FEED:
-        return state
     return begin(state, Action.HIGHFIVE, now)
 
 
@@ -342,7 +353,7 @@ def play(state: Companion, action: Action, now: float) -> Companion:
         return replace(state, tickle_requests=state.tickle_requests + 1,
                        tickle_guard_early=(state.tickle_requests == 2
                                           and now < state.started_at + TICKLE_GUARD_JOIN))
-    if state.action in {Action.FEED, Action.TICKLE, Action.DANCE, Action.BELLY_GUARD, Action.PEEK}:
+    if state.meal_in_progress or state.action in {Action.TICKLE, Action.DANCE, Action.BELLY_GUARD, Action.PEEK}:
         return state
     if state.action == Action.WAKE:
         return replace(state, wake_into=action)
@@ -352,7 +363,7 @@ def play(state: Companion, action: Action, now: float) -> Companion:
 
 
 def balance_hat(state: Companion, now: float) -> Companion:
-    if state.action in {Action.FEED, Action.BALANCE, Action.CAP_GUARD, Action.PROTECT}:
+    if state.meal_in_progress or state.action in {Action.BALANCE, Action.CAP_GUARD, Action.PROTECT}:
         return state
     if state.action == Action.WAKE:
         return replace(state, wake_into=Action.BALANCE)
@@ -362,7 +373,7 @@ def balance_hat(state: Companion, now: float) -> Companion:
 
 
 def guard_hat(state: Companion, now: float) -> Companion:
-    if state.action in {Action.FEED, Action.CAP_GUARD, Action.PROTECT}:
+    if state.meal_in_progress or state.action in {Action.CAP_GUARD, Action.PROTECT}:
         return state
     if state.action == Action.WAKE:
         return replace(state, wake_into=Action.CAP_GUARD)

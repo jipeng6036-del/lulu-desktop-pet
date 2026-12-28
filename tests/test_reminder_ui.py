@@ -53,6 +53,147 @@ class ReminderUiTests(unittest.TestCase):
         self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),
                              canvas.winfo_rootx()+canvas.winfo_width())
 
+    def combined(self, standard=True, kinds=("water", "toilet", "rest"), area=None):
+        pending = list(kinds)
+        choices = []
+
+        def respond(kind, response, token):
+            choices.append((kind, response))
+            pending.remove(kind)
+            prompt.show(tuple(pending), token, area or self.area)
+
+        prompt = ReminderWindow(self.root, respond, standard=standard)
+        prompt.show(kinds, 7, area or self.area)
+        self.root.update()
+        return prompt, choices
+
+    def test_held_return_only_skips_one_row_and_keeps_skip_focused(self):
+        prompt, choices = self.combined()
+        try:
+            prompt.buttons["water", "skip"].focus_force()
+            self.root.update()
+            for _ in range(3):
+                self.root.focus_get().event_generate("<KeyPress-Return>")
+                self.root.update()
+            self.assertEqual(choices, [("water", "skip")])
+            self.assertIs(self.root.focus_get(), prompt.buttons["toilet", "skip"])
+            self.root.focus_get().event_generate("<KeyRelease-Return>")
+            self.root.focus_get().event_generate("<KeyPress-Return>")
+            self.root.update()
+            self.assertEqual(choices, [("water", "skip"), ("toilet", "skip")])
+        finally:
+            prompt.close()
+
+    def test_space_keeps_the_next_action_in_view_near_the_end_of_the_list(self):
+        prompt, choices = self.combined(kinds=KINDS, area=Rect(0, 0, 470, 360))
+        try:
+            focused = prompt.buttons[KINDS[-2], "done"]
+            focused.focus_force()
+            self.root.update()
+            focused.event_generate("<KeyPress-space>")
+            focused.event_generate("<KeyRelease-space>")
+            self.root.update()
+            self.assertEqual(choices, [(KINDS[-2], "done")])
+            next_button = prompt.buttons[KINDS[-1], "done"]
+            self.assertIs(self.root.focus_get(), next_button)
+            self.assert_in_canvas(prompt, next_button)
+            next_button.event_generate("<KeyPress-space>")
+            next_button.event_generate("<KeyRelease-space>")
+            self.root.update()
+            self.assertIs(self.root.focus_get(), prompt.buttons[KINDS[-3], "done"])
+        finally:
+            prompt.close()
+
+    def test_after_snoozing_the_next_row_keeps_its_snooze_button_focused(self):
+        prompt, choices = self.combined()
+        try:
+            prompt.snooze_buttons["water"].invoke()
+            amount = prompt.buttons["water", "later5"]
+            amount.focus_force()
+            self.root.update()
+            amount.event_generate("<Return>")
+            self.root.update()
+            self.assertEqual(choices, [("water", "later5")])
+            trigger = prompt.snooze_buttons["toilet"]
+            self.assertIs(self.root.focus_get(), trigger)
+            trigger.event_generate("<Return>")
+            self.assertIsNone(prompt.open_snooze)
+            trigger.event_generate("<KeyRelease-Return>")
+            trigger.event_generate("<Return>")
+            self.assertEqual(prompt.open_snooze, "toilet")
+            self.assertEqual(len(choices), 1)
+        finally:
+            prompt.close()
+
+    def test_focus_leaving_the_window_clears_a_missing_key_release(self):
+        prompt, choices = self.combined()
+        try:
+            first = prompt.buttons["water", "done"]
+            first.focus_force()
+            self.root.update()
+            first.event_generate("<Return>")
+            self.root.update()
+            self.root.focus_force()
+            self.root.update()
+            next_button = prompt.buttons["toilet", "skip"]
+            next_button.focus_force()
+            self.root.update()
+            next_button.event_generate("<Return>")
+            self.assertEqual(choices, [("water", "done"), ("toilet", "skip")])
+        finally:
+            prompt.close()
+
+    def test_escape_recovers_after_key_up_went_to_a_different_application(self):
+        if self.root.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Win32 focus queue")
+        from ctypes import WinDLL, wintypes
+
+        set_focus = WinDLL("user32", use_last_error=True).SetFocus
+        set_focus.argtypes = [wintypes.HWND]
+        set_focus.restype = wintypes.HWND
+        prompt, choices = self.combined()
+        try:
+            trigger = prompt.snooze_buttons["water"]
+            trigger.invoke()
+            trigger.focus_force()
+            self.root.update()
+            trigger.event_generate("<Escape>")
+            self.root.update()
+            self.assertIsNone(prompt.open_snooze)
+            # Clear only this thread's current focus. A second Tk interpreter
+            # on the same thread may not deliver WM_KILLFOCUS to the first.
+            self.assertIs(self.root.focus_get(), trigger)
+            self.assertTrue(set_focus(None))
+            self.root.update()
+            self.assertIsNone(prompt.window.focus_get())
+            trigger.focus_force()
+            self.root.update()
+            trigger.event_generate("<Escape>")
+            self.assertEqual([value for _, value in choices], ["skip", "skip", "skip"])
+        finally:
+            prompt.close()
+
+    def test_double_click_cannot_answer_the_next_row_in_the_same_place(self):
+        for standard in (True, False):
+            with self.subTest(standard=standard):
+                prompt, choices = self.combined(standard=standard)
+                try:
+                    def click(kind, at, root_x=540):
+                        item = prompt.buttons[kind, "done"]
+                        for event, time in (("<ButtonPress-1>", at), ("<ButtonRelease-1>", at+15)):
+                            item.event_generate(event, time=time, x=10, y=10, rootx=root_x, rooty=230)
+                        self.root.update()
+
+                    click("water", 100)
+                    click("toilet", 180, 541)
+                    self.assertEqual(choices, [("water", "done")])
+                    click("toilet", 250, 565)
+                    self.assertEqual(choices[-1], ("toilet", "done"))
+                    click("rest", 1000, 565)
+                    self.assertEqual(choices[-1], ("rest", "done"))
+                finally:
+                    prompt.close()
+
     def test_200_percent_decorated_window_shows_first_row_and_scrolls_to_focused_actions(self):
         self.root.tk.call("tk", "scaling", 2*96/72)
         area = Rect(0, 0, 450, 350)
@@ -88,6 +229,7 @@ class ReminderUiTests(unittest.TestCase):
             self.root.update()
             self.assert_in_canvas(prompt, button)
             button.event_generate("<Return>")
+            button.event_generate("<KeyRelease-Return>")
         self.assertEqual([call.args for call in response.call_args_list], [(kind, "done", 8) for kind in KINDS])
         position = prompt.canvas.yview()
         prompt.show(KINDS, 8, area, no_snooze=("work_end",))
@@ -249,8 +391,152 @@ class ReminderUiTests(unittest.TestCase):
         self.assertTrue(prompt.visible)
         response.assert_not_called()
         trigger.event_generate("<Escape>")
+        response.assert_not_called()
+        trigger.event_generate("<KeyRelease-Escape>")
+        trigger.event_generate("<Escape>")
         response.assert_called_once_with("water", "skip", 1)
         prompt.close()
+
+    def test_midnight_rollover_keeps_valid_choices_and_does_not_redirect_a_space_release(self):
+        response = Mock()
+        prompt = ReminderWindow(self.root, response, standard=True)
+        kinds = ("water", "meal")
+        prompt.show(kinds, 1, self.area)
+        prompt.snooze_buttons["meal"].invoke()
+        prompt.buttons["meal", "later5"].focus_force()
+        self.root.update()
+        prompt.show(kinds, 1, self.area, snooze_choices={"meal": ("later5", "later")})
+        self.root.update()
+        self.assertEqual(prompt.open_snooze, "meal")
+        self.assertNotIn(("meal", "later15"), prompt.buttons)
+        five = prompt.buttons["meal", "later5"]
+        self.assertIs(five, self.root.focus_get())
+        self.assertTrue(five.winfo_viewable())
+        five.event_generate("<KeyPress-space>")
+        prompt.show(kinds, 1, self.area, snooze_choices={"meal": ()})
+        self.root.update()
+        self.assertIsNone(prompt.open_snooze)
+        self.assertNotIn("meal", prompt.snooze_buttons)
+        self.assertIn(("water", "later15"), prompt.buttons)
+        focus = self.root.focus_get()
+        self.assertIs(focus, prompt.buttons["meal", "skip"])
+        focus.event_generate("<KeyPress-space>")
+        focus.event_generate("<KeyRelease-space>")
+        self.root.update()
+        response.assert_not_called()
+        focus.event_generate("<KeyPress-space>")
+        focus.event_generate("<KeyRelease-space>")
+        response.assert_called_once_with("meal", "skip", 1)
+        prompt.close()
+
+    def test_space_release_still_activates_the_same_valid_choice_after_row_rebuild(self):
+        for kind in ("meal", "water"):
+            with self.subTest(kind=kind):
+                response = Mock()
+                prompt = ReminderWindow(self.root, response, standard=True)
+                prompt.show(("water", "meal"), 1, self.area)
+                prompt.snooze_buttons[kind].invoke()
+                before = prompt.buttons[kind, "later5"]
+                before.focus_force()
+                self.root.update()
+                before.event_generate("<KeyPress-space>")
+                prompt.show(("water", "meal"), 1, self.area, snooze_choices={"meal": ("later5",)})
+                self.root.update()
+                after = prompt.buttons[kind, "later5"]
+                self.assertIs(self.root.focus_get(), after)
+                after.event_generate("<KeyRelease-space>")
+                response.assert_called_once_with(kind, "later5", 1)
+                prompt.close()
+
+    def test_a_cancelled_space_is_not_revived_by_focus_return_and_a_cutoff(self):
+        for action in ("done", "skip", "later5"):
+            with self.subTest(action=action):
+                response = Mock()
+                prompt = ReminderWindow(self.root, response, standard=True)
+                prompt.show(("meal",), 1, self.area)
+                if action == "later5":
+                    prompt.snooze_buttons["meal"].invoke()
+                before = prompt.buttons["meal", action]
+                before.focus_force()
+                self.root.update()
+                before.event_generate("<KeyPress-space>")
+                self.assertTrue(before.key_down)
+                prompt.snooze_buttons["meal"].focus_set()
+                self.root.update()
+                before.focus_set()
+                self.root.update()
+                self.assertFalse(before.key_down)
+                prompt.show(("meal",), 1, self.area, snooze_choices={"meal": ("later5",)})
+                self.root.update()
+                after = prompt.buttons["meal", action]
+                self.assertIs(after, self.root.focus_get())
+                after.event_generate("<KeyPress-space>")
+                after.event_generate("<KeyRelease-space>")
+                response.assert_not_called()
+                after.event_generate("<KeyPress-space>")
+                after.event_generate("<KeyRelease-space>")
+                response.assert_called_once_with("meal", action, 1)
+                prompt.close()
+
+    def test_a_midnight_cutoff_does_not_collapse_another_rows_snooze_controls(self):
+        response = Mock()
+        prompt = ReminderWindow(self.root, response)
+        kinds = ("water", "work_end")
+        prompt.show(kinds, 1, self.area)
+        prompt.snooze_buttons["water"].invoke()
+        prompt.show(kinds, 1, self.area, snooze_choices={"work_end": ()})
+        self.root.update()
+        self.assertEqual(prompt.open_snooze, "water")
+        self.assertTrue(prompt.buttons["water", "later15"].winfo_viewable())
+        prompt.buttons["water", "later15"].invoke()
+        response.assert_called_once_with("water", "later15", 1)
+        prompt.close()
+
+    def test_pointer_leave_during_keyboard_snooze_does_not_cancel_the_focused_choice(self):
+        from types import SimpleNamespace
+
+        response = Mock()
+        prompt = ReminderWindow(self.root, response, standard=True)
+        prompt.show(("water", "meal"), 1, self.area)
+        prompt.snooze_buttons["water"].invoke()
+        button = prompt.buttons["water", "later5"]
+        button.focus_force()
+        self.root.update()
+        button.event_generate("<KeyPress-space>")
+        prompt._mouse_leave(SimpleNamespace(x_root=-1000, y_root=-1000))
+        settled = tk.BooleanVar(self.root)
+        self.root.after(200, settled.set, True)
+        self.root.wait_variable(settled)
+        self.assertIs(self.root.focus_get(), button)
+        button.event_generate("<KeyRelease-space>")
+        response.assert_called_once_with("water", "later5", 1)
+        prompt.close()
+
+    def test_hiding_or_closing_a_scrolling_prompt_stops_the_held_scrollbar(self):
+        if not self.root.tk.call("info", "commands", "::ttk::CancelRepeat"):
+            self.skipTest("Tk theme has no shared repeat timer")
+
+        def repeating():
+            return any("ttk::Repeat" in str(self.root.tk.call("after", "info", job)[0])
+                       for job in self.root.tk.call("after", "info"))
+
+        for standard, button in ((False, 1), (True, 1), (False, 2), (True, 2)):
+            with self.subTest(standard=standard, button=button):
+                prompt = ReminderWindow(self.root, Mock(), standard=standard)
+                for token in (1, 2):
+                    prompt.show(KINDS, token, self.area)
+                    self.root.update()
+                    bar = prompt.scrollbar
+                    self.assertTrue(bar.winfo_viewable())
+                    x, y = bar.winfo_width()//2, bar.winfo_height()-8
+                    bar.event_generate(f"<ButtonPress-{button}>", x=x, y=y)
+                    self.assertTrue(repeating())
+                    if token == 1:
+                        prompt.hide()
+                    else:
+                        prompt.close()
+                    self.root.update()
+                    self.assertFalse(repeating())
 
     def test_panel_display_presets_are_part_of_validated_options(self):
         panel = ReminderPanel(self.root, ReminderOptions(), 25, 2, Mock(), Mock(), Mock(), Mock(), self.area)

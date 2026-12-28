@@ -16,6 +16,9 @@ class AnimationPolishTests(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
         self.root.withdraw()
+        # These offscreen tests can close without entering a main loop.
+        # Let the interpreter deliver its initial theme events while alive.
+        self.root.update_idletasks()
         self.window = PetWindow(self.root, Path(__file__).resolve().parents[1] / "assets" / "lulu")
 
     def tearDown(self):

@@ -87,6 +87,70 @@ class OrangeRelayWindowTests(unittest.TestCase):
         self.assertEqual(self.window.bond.games, 2)
         self.assertEqual(self.window.home_position, home)
 
+    def test_fetch_space_follows_the_short_arc_and_waits_for_a_fresh_press_at_delivery(self):
+        w = self.window
+        w.companion = sleep(w.companion, 100)
+        now = 100.2
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_fetch()
+            self.assertTrue(w.pending_fetch)
+            self.assertIsNone(w.fetch_game)
+            w.label.focus_force()
+            self.root.update()
+            w.label.event_generate("<KeyPress-space>")
+            now = 102
+            w._advance_state()
+            self.root.after_cancel(w.state_job)
+            game = w.fetch_game
+            w._advance_fetch(now, 1/30)
+            self.assertEqual(game.phase, FetchPhase.READY)
+            self.assertIn("空格", w.game_card.key[1])
+            w.label.event_generate("<KeyPress-space>")
+            self.assertEqual(game.phase, FetchPhase.READY)
+            w.label.event_generate("<KeyRelease-space>")
+            now += 4.2
+            w._advance_fetch(now, 1/30)
+            self.assertIsNone(w.game_card)
+            w.label.event_generate("<KeyPress-space>")
+            self.assertEqual(game.phase, FetchPhase.FLIGHT)
+            self.assertAlmostEqual(abs(game.body.velocity.x), 260*game.scale)
+            self.assertAlmostEqual(game.body.velocity.y, -210*game.scale)
+            self.assertFalse(w.toy_window.dragging)
+            self.assertIsNone(w.toy_window.label.grab_current())
+            now, phases = self.drive_to_delivery(now)
+            self.assertTrue({"chase", "pickup", "carry", "deliver"} <= phases)
+            self.assertIn("空格", w.game_card.key[1])
+            w.label.event_generate("<KeyPress-space>")
+            self.assertEqual(game.phase, FetchPhase.DELIVER)
+            w.label.event_generate("<KeyRelease-space>")
+            w.label.event_generate("<KeyPress-space>")
+            w.label.event_generate("<KeyRelease-space>")
+            self.assertIsNone(w.fetch_game)
+            self.assertTrue(game.success)
+            self.assertEqual(w.bond.games, 1)
+            self.assertIsNone(w.game_card)
+
+    def test_fetch_key_never_takes_over_a_mouse_drag_or_an_expired_offer(self):
+        w = self.window
+        now = 100
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_fetch()
+            game = w.fetch_game
+            w.label.focus_force()
+            self.root.update()
+            now += 1.3
+            w._advance_fetch(now, 1/30)
+            self.assertTrue(w._grab_toy(game.ball_position))
+            self.assertTrue(w._game_key("space"))
+            self.assertEqual(game.phase, FetchPhase.DRAGGING)
+            w._abort_toy_drag()
+            self.assertEqual(game.phase, FetchPhase.READY)
+            now = game.deadline+.01
+            self.assertTrue(w._game_key("space"))
+            self.assertIsNone(w.fetch_game)
+            self.assertIsNone(w.game_card)
+            self.assertEqual(w.bond.games, 0)
+
     def test_pause_cancels_an_active_throw_drag_and_ignores_late_release(self):
         with patch("lulu_pet.pet_window.time.monotonic", return_value=100):
             self.window._start_fetch()
@@ -205,13 +269,14 @@ class OrangeRelayWindowTests(unittest.TestCase):
             self.window._toggle_paused()
         with patch("lulu_pet.pet_window.time.monotonic", return_value=200):
             self.window._advance_motion()
-            self.root.after_cancel(self.window.motion_job)
+            self.assertIsNone(self.window.motion_job)
         self.assertEqual(game.ball_position, paused_ball)
         self.assertEqual(game.last_pet, paused_pet)
         self.assertEqual(game.phase, FetchPhase.CHASE)
         with patch("lulu_pet.pet_window.time.monotonic", return_value=202.8):
             self.window.paused_var.set(False)
             self.window._toggle_paused()
+            self.assertIn(self.window.motion_job, self.root.tk.call("after", "info"))
             self.assertAlmostEqual(game.deadline, paused_deadline + 100)
             self.window.games_menu.invoke(self.window.cancel_fetch_index)
             self.assertFalse(game.success)

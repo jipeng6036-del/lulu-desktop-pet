@@ -60,19 +60,25 @@ def main() -> None:
                     phase=window.fetch_game.phase.value if window.fetch_game else "none"), add="+")
 
     window._show_current_frame = render
-    game_index = next(i for i in range(window.menu.index("end") + 1)
-                      if window.menu.type(i) == "command" and window.menu.entrycget(i, "label") == "玩丢橘子")
-    root.bind("<F6>", lambda event: window.menu.invoke(game_index))
-    work_index = next(i for i in range(window.menu.index("end") + 1)
-                      if window.menu.type(i) == "checkbutton" and window.menu.entrycget(i, "label") == "陪我工作")
-    root.bind("<F7>", lambda event: window.menu.invoke(work_index))
+    games, modes = window.games_menu, window.modes_menu
+    game_index = next(i for i in range(games.index("end") + 1)
+                      if games.type(i) == "command" and games.entrycget(i, "label") == "玩丢橘子")
+    work_index = next(i for i in range(modes.index("end") + 1)
+                      if modes.type(i) == "checkbutton" and modes.entrycget(i, "label") == "陪我工作")
+
+    def start_game(_event=None):
+        window._sync_games_menu()
+        games.invoke(game_index)
+
+    root.bind("<F6>", start_game)
+    root.bind("<F7>", lambda event: modes.invoke(work_index))
     for event_name in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>"):
         window.label.bind(event_name, lambda event: write(
             "pet-input", event=str(event.type), point=[event.x_root, event.y_root],
             dragging=window.drag_active, position=[root.winfo_x(), root.winfo_y()],
-            grabbed=window.label.grab_current() is window.label), add="+")
+            **window.capture_diagnostics()), add="+")
     if args.start_game:
-        root.after(500, window._start_fetch)
+        root.after(500, start_game)
     root.after(args.lifetime_ms, window.close)
     root.mainloop()
 

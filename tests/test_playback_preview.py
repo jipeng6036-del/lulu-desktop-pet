@@ -1,5 +1,8 @@
-from types import SimpleNamespace
+import os
+import subprocess
+import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -29,6 +32,17 @@ class PlaybackCacheTests(unittest.TestCase):
 
 class PresentationPacingTests(unittest.TestCase):
     def test_normal_entry_uses_one_precise_clock_for_frame_selection_and_callbacks(self):
+        # run_app enables per-monitor DPI for the entire Windows process.
+        # Exercise the real entry point without changing later Tk fixtures.
+        if sys.platform == "win32" and __name__ != "__main__":
+            result = subprocess.run(
+                [sys.executable, "-B", __file__, f"{type(self).__name__}.{self._testMethodName}"],
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+                capture_output=True, text=True, errors="replace", timeout=45,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Ran 1 test", result.stderr)
+            return
         clocks = []
 
         def mount(*args, **kwargs):
@@ -91,3 +105,7 @@ class PresentationWindowPacingTests(unittest.TestCase):
               patch.object(window, "_show_current_frame", order.paint)):
             window._advance_frame()
         self.assertEqual([step[0] for step in order.mock_calls], ["schedule", "paint"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -50,7 +50,7 @@ def main():
     for name in ("<ButtonPress-1>","<B1-Motion>","<ButtonRelease-1>"):
         window.label.bind(name,lambda event:write("input",event=str(event.type),
                           point=[event.x_root,event.y_root],dragging=window.drag_active,
-                          grabbed=window.label.grab_current() is window.label),add="+")
+                          **window.capture_diagnostics()),add="+")
     root.after(300,lambda:write("ready",tray=bool(window.tray.icon.visible),
                                size=[root.winfo_width(),root.winfo_height()]))
     root.after(args.lifetime_ms,window.close)

@@ -23,6 +23,7 @@ HOLD_SECONDS = 60
 PICKUP_BRAKE_SECONDS = .14
 MAX_RECOVERY_SECONDS = 45
 MAX_RUN_SPEED = 1000.0
+TRAVEL_MARGIN = 1.5
 ROLL_DECELERATION = 210
 ROLL_HANDOFF_SECONDS = 8
 
@@ -140,10 +141,12 @@ class FetchGame:
         self.drag_origin = Point(0, 0)
         self.drag_distance = 0.0
         self.started_at = now
+        self.flight_at = now
         self.phase_at = now
         self.last_at = now
         self.deadline = now + WAIT_SECONDS
         self.hold_deadline: float | None = None
+        self.basket_aim = False
         self.phase = FetchPhase.READY if offered else FetchPhase.OFFER
         self.delivered = False
         self.success = False
@@ -283,6 +286,9 @@ class FetchGame:
         ball = Point(round(self.body.position.x), round(self.body.position.y))
         if self.mode == "roll":
             return Point(ball.x - round(self.roll_paw_x * self.scale) - self.client_offset.x, self.origin.y)
+        return self._pickup_target(ball)
+
+    def _pickup_target(self, ball: Point) -> Point:
         point=Point(round(ball.x-96*self.scale-self.client_offset.x),
                     round(ball.y-self.pickup_height*self.scale-self.client_offset.y))
         if self.pet_area is not None:
@@ -320,19 +326,34 @@ class FetchGame:
     def window_position(self, actor):
         return self.pet_area.clamp(actor,*self.pet_size) if self.canvas_gutter else actor
 
-    def _reserve_recovery(self, now: float) -> None:
+    def _reserve_recovery(self, now: float, *, airborne=False) -> None:
         if not self.free_range and self.mode != "roll":
             return
         target = self.target
         route = distance(self.last_pet, target) + distance(target, self.origin)
+        if airborne and self.free_range:
+            # On tall displays the chase can start before the first bounce.
+            # Keep the ordinary pace if the remaining descent still fits
+            # within the travel allowance.
+            floor = self._pickup_target(Point(round(self.body.position.x), round(self.bounds.bottom-self.radius)))
+            landing_route = distance(self.last_pet, floor) + distance(floor, self.origin)
+            route = max(route, landing_route / TRAVEL_MARGIN)
         self.travel_speed = max(self.walk_speed, min(MAX_RUN_SPEED, route / 9.0))
+        self._allow_travel(now, route)
+
+    def _allow_travel(self, now: float, route: float) -> None:
         # Allow flight, the approach at either edge, pickup, and the delivery
         # pause in addition to travel. A stalled recovery still ends by itself.
-        budget = min(MAX_RECOVERY_SECONDS, 8.0 + 1.5 * route / self.travel_speed)
-        self.deadline = max(self.deadline, now + budget)
+        limit = self.flight_at + MAX_RECOVERY_SECONDS
+        budget = 8.0 + TRAVEL_MARGIN * route / self.travel_speed
+        self.deadline = max(self.deadline, min(limit, now + budget))
 
     def _prepare_pickup(self, now: float) -> None:
         pet = self.last_pet
+        if self.free_range:
+            # A diagonal throw can keep drifting sideways during pursuit.
+            # Reserve the actual return once, without changing the gait.
+            self._allow_travel(now, distance(pet, self.origin))
         reach = Point(round(pet.x + self.client_offset.x + 96 * self.scale),
                       round(pet.y + self.client_offset.y + self.pickup_height * self.scale))
         if self.recovery:
@@ -352,6 +373,8 @@ class FetchGame:
 
     def _enter(self, phase: FetchPhase, now: float) -> None:
         self.phase, self.phase_at = phase, now
+        if phase == FetchPhase.FLIGHT:
+            self.flight_at = now
         if phase in {FetchPhase.CHASE, FetchPhase.CARRY}:
             self.settled_at = None
         if phase==FetchPhase.CARRY:
@@ -427,7 +450,49 @@ class FetchGame:
             self.accumulator -= self.fixed_step
             self.physics_steps += 1
 
+    def expire(self, now: float) -> bool:
+        """An accepted hold replaces the shorter wait until the hand lets go."""
+        deadline = self.hold_deadline if self.hold_deadline is not None else self.deadline
+        if self.active and now >= deadline:
+            self.cancel()
+        return not self.active
+
+    def aim_basket(self, now: float, dx: int, dy: int) -> bool:
+        if self.basket is None or self.phase != FetchPhase.READY or self.expire(now):
+            return False
+        ball = self.ball_position
+        step = max(1, round(18 * self.scale))
+        target = self.bounds.clamp(Point(ball.x + dx*step, ball.y + dy*step), self.radius)
+        if target == ball:
+            return False
+        if not self.basket_aim:
+            self.hold_deadline = now + HOLD_SECONDS
+        self.basket_aim = True
+        self.body.position = target.x, target.y
+        return True
+
+    def drop_basket(self, now: float) -> bool:
+        if (self.basket is None or self.phase != FetchPhase.READY or self.expire(now)
+                or not self.basket_aim or not self.basket.throw()):
+            return False
+        # Arrow repeats should not become a fling. Gravity, rim crossing and
+        # the recovery animation all follow the normal pointer release path.
+        self.basket_aim = False
+        self.hold_deadline = None
+        self._fly(now, 0.0, 0.0)
+        return True
+
+    @property
+    def over_basket(self) -> bool:
+        if self.basket is None:
+            return False
+        x, y = self.body.position
+        hoop = self.basket.hoop
+        return y < hoop.y and hoop.clears_rim(x, BALL_VISIBLE_RADIUS * self.scale)
+
     def grab(self, now: float, point: Point) -> None:
+        if self.expire(now):
+            return
         if self.basket is not None and self.phase != FetchPhase.READY:
             return
         if self.phase == FetchPhase.DELIVER:
@@ -446,12 +511,12 @@ class FetchGame:
         self.drag_offset = Point(point.x - ball.x, point.y - ball.y)
         self.samples = [(now, point)]
         self.body.velocity = (0, 0)
-        if self.free_range or self.mode == "roll":
+        if (self.free_range or self.mode == "roll") and not self.basket_aim:
             self.hold_deadline = now + HOLD_SECONDS
         self._enter(FetchPhase.DRAGGING, now)
 
     def drag(self, now: float, point: Point) -> None:
-        if self.phase != FetchPhase.DRAGGING:
+        if self.phase != FetchPhase.DRAGGING or self.expire(now):
             return
         if self.mode == "roll":
             self._move_rolling_ball(point.x - self.drag_offset.x)
@@ -467,13 +532,16 @@ class FetchGame:
         if self.phase != FetchPhase.DRAGGING:
             return
         self.drag(now, point)
-        self.hold_deadline = None
+        if not self.active:
+            return
         if self.basket is not None:
             if self.drag_distance < 6 * self.scale:
                 self.abort_drag(now)
                 return
             if not self.basket.throw():
                 return
+            self.basket_aim = False
+        self.hold_deadline = None
         if self.relay_pending:
             self.relay_pending = False
             if self.drag_distance < 6 * self.scale:
@@ -505,13 +573,13 @@ class FetchGame:
                 near_left, near_right = self.bounds.left, self.bounds.right
             vx = (-260 if self.body.position.x > (near_left + near_right) / 2 else 260) * self.scale
             vy = -210*self.scale
-        if self.basket is not None:
-            hoop = self.basket.hoop
-            x, y = self.body.position
-            if y < hoop.y and abs(x - hoop.x) + BALL_VISIBLE_RADIUS * self.scale < hoop.width / 2:
-                # Deliberate drops inside the open rim preserve the horizontal
-                # aim. Outside it the normal throw still uses the drag velocity.
-                vx = 0
+        if self.over_basket:
+            # Deliberate drops inside the open rim preserve the horizontal
+            # aim. Outside it the normal throw still uses the drag velocity.
+            vx = 0
+        self._fly(now, vx, vy)
+
+    def _fly(self, now: float, vx: float, vy: float) -> None:
         self.body.velocity = vx, vy
         self.body.angular_velocity = vx / 70
         self.body.activate()
@@ -521,10 +589,11 @@ class FetchGame:
         self._reserve_recovery(now)
 
     def abort_drag(self, now: float) -> None:
-        if self.phase != FetchPhase.DRAGGING:
+        if self.phase != FetchPhase.DRAGGING or self.expire(now):
             return
-        self.hold_deadline = None
-        self.deadline = now + WAIT_SECONDS
+        if not self.basket_aim:
+            self.hold_deadline = None
+            self.deadline = now + WAIT_SECONDS
         self.relay_pending = False
         self.roll_lower_from = None
         self.body.position = self.drag_start.x, self.drag_start.y
@@ -535,9 +604,7 @@ class FetchGame:
             return
         dt = max(0.0, min(0.1, now - self.last_at))
         self.last_at, self.last_pet = now, pet
-        deadline = self.hold_deadline if self.hold_deadline is not None else self.deadline
-        if now >= deadline:
-            self.cancel()
+        if self.expire(now):
             return
         age = now - self.phase_at
         if self.mode == "roll" and self.phase in {FetchPhase.ROLL_LOOK, FetchPhase.ROLL_REACH,
@@ -554,7 +621,7 @@ class FetchGame:
             if self.phase == FetchPhase.FLIGHT and age >= 0.65 and ((on_floor and self.speed < 80) or age >= 2):
                 inspect = self.variant == "inspect" and not self.flair_used
                 self.flair_used = self.flair_used or inspect
-                self._reserve_recovery(now)
+                self._reserve_recovery(now, airborne=not on_floor)
                 self._enter(FetchPhase.INSPECT if inspect else FetchPhase.CHASE, now)
             elif self.phase == FetchPhase.CHASE:
                 if not is_near(pet, self.target, (4 if self.free_range else 12) * self.scale):
@@ -621,6 +688,7 @@ class FetchGame:
 
     def shift_clock(self, delta: float) -> None:
         self.started_at += delta
+        self.flight_at += delta
         self.phase_at += delta
         self.tracking_at += delta
         self.last_at += delta
@@ -639,6 +707,7 @@ class FetchGame:
             self._enter(FetchPhase.DONE, now)
 
     def cancel(self) -> None:
+        self.basket_aim = False
         if self.mode == "roll":
             self.body.velocity = (0, 0)
         self.success = self.delivered

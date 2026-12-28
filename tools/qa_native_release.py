@@ -101,7 +101,7 @@ def main():
     def log(event):
         report["events"].append({"event": str(event.type), "point": [event.x_root, event.y_root],
                                  "dragging": pet.drag_active, "action": pet.companion.action.value,
-                                 "grabbed": pet.label.grab_current() is pet.label})
+                                 **pet.capture_diagnostics()})
         save()
     for event in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>"):
         pet.label.bind(event, log, add="+")

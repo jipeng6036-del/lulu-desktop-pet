@@ -5,14 +5,17 @@ from math import exp, hypot
 import time
 import tkinter as tk
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import replace, fields
 from datetime import date
+from io import BytesIO
+from itertools import islice
 from pathlib import Path
 
 try:
     from PIL import ImageTk
-    from lulu_pet.animation import SpriteAnimator
+    from lulu_pet.animation import SpriteAnimator, breath_span
     from lulu_pet.desktop_image import (
         ALPHA_TABLE, DetailLookahead, color_key_image, prepare_actor_frame, resize_sprite, transform_sprite,
     )
@@ -22,14 +25,15 @@ except ImportError:
 
 from lulu_pet.asset_loader import MissingFramesError, validate_required_states
 from lulu_pet.bond import Bond, award
+from lulu_pet.context_menu import PetMenu
 from lulu_pet.toy_window import ToyWindow
 from lulu_pet.single_instance import DesktopInstance
-from lulu_pet.version import APP_TITLE
+from lulu_pet.version import APP_TITLE, QA_WINDOW_TITLE
 from lulu_pet.ground_geometry import ground_anchor, nest_origin, map_anchor
 from lulu_pet.gift_gesture import GIFT_FRUIT_SIZE, GiftHit, gift_foreground, gift_orange
 from lulu_pet.interaction_frequency import FREQUENCIES, LABELS
 from lulu_pet.dance import DanceSession
-from lulu_pet.game_window import GameCard, HoopWindow, RollTargetWindow
+from lulu_pet.game_window import ARROW_STEPS, GameCard, GameKeys, HoopWindow, RollTargetWindow
 from lulu_pet.minigames import BasketGame, Hoop, RhythmGame, RhythmPhase
 from lulu_pet.precision_roll import PrecisionRoll, RollLane, RollPhase
 from lulu_pet.rest_session import RestSession, RestPhase
@@ -53,7 +57,10 @@ from lulu_pet.movement import Motion, Point, ease_toward, is_near
 from lulu_pet.motion_feel import LiveTouch, MotionFeel, MotionStyle, TouchFeel
 from lulu_pet.ambient_motion import AmbientMotion, ambient_mode, emotion_frame
 from lulu_pet.work_buddy import WorkBuddy
-from lulu_pet.window_styles import MACOS, bind_context_menu, desktop_pointer, noactivate_on_hit, overlay_background, sprite_label
+from lulu_pet.window_styles import (
+    MACOS, PointerPress, bind_context_menu, bind_escape, capture_flags, desktop_pointer, focus_on_click,
+    noactivate_on_hit, overlay_background, sprite_label,
+)
 from lulu_pet.companion_policy import CompanionPolicy
 from lulu_pet.frame_pacing import InteractionTimer, frame_deadline
 from lulu_pet.action_director import ActionDirector
@@ -116,6 +123,9 @@ TRANSPARENT_COLOR = "#f7fbff"
 PHOTO_CACHE_LIMIT = 32
 PHOTO_CACHE_BYTES = 24 * 1024 * 1024
 MEAL_CLIPS = ("feed-open", "feed-eat", "feed-close")
+GAME_CHOICES = (("fetch", "玩丢橘子"), ("roll", "玩滚橘子"), ("pass", "把橘子推给你"),
+                ("basket", "橘子投篮 · 三投"), ("precision", "橘子滚准 · 三球"), ("rhythm", "节奏击掌"))
+SWITCHABLE_GAMES = {"fetch", "roll", "pass", "basket"}
 LIVELY_STATES = ["gaze", "petting", "feeding", "sleep", "highfive", "adjust_hat", "protect_hat", "full", "attention", "fetch", "social", "props"]
 
 
@@ -141,6 +151,29 @@ def _flick_ear(image, side, amount):
     return result
 
 
+class _SourceFrames(Sequence[tk.PhotoImage]):
+    """Tk copies for inspecting the original poses when Pillow owns playback."""
+
+    def __init__(self, root, images):
+        self.root = root
+        self.images = images
+        self.photos = [None] * len(images)
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(len(self))[index]]
+        if self.photos[index] is None:
+            # Keep the pixels loaded at startup, even if the portable folder
+            # subsequently moves. Tk's PNG reader also retains transparency_get.
+            with BytesIO() as data:
+                self.images[index].save(data, format="PNG", compress_level=0)
+                self.photos[index] = tk.PhotoImage(master=self.root, data=data.getvalue(), format="png")
+        return self.photos[index]
+
+
 class PetWindow:
     @staticmethod
     def _now() -> float:
@@ -155,12 +188,18 @@ class PetWindow:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.asset_root = asset_root
         self.settings_path = settings_path
+        self._defer_preference_write = False
+        self._preference_write_pending = False
+        self._profile_protected = False
         self.task_feedback = None
         self.preferences = Preferences()
         if settings_path is not None:
             try:
                 self.preferences = load_preferences(settings_path)
             except PreferencesError as error:
+                # Even a short read lock means this session started with
+                # defaults. Never write them over a profile we didn't load.
+                self._profile_protected = True
                 LOGGER.warning("Lulu preferences could not be loaded; using defaults: %s", error)
         self.display_provider=display_provider or (lambda:enumerate_displays(root.winfo_screenwidth(),root.winfo_screenheight()))
         self.region=self.display_provider()
@@ -184,7 +223,7 @@ class PetWindow:
         self.rest_minutes = self.preferences.rest_minutes
         self.rest_session = RestSession()
         self.rest_window = None
-        self.rest_ui_failed = False
+        self.rest_ui_retry_at = float("-inf")
         self.nest_phase = None
         self.nest_return_position = None
         self.nest_sleep_seconds = REST_SECONDS
@@ -204,10 +243,6 @@ class PetWindow:
                 raise MissingFramesError(f"{name}: expected {expected} frames, found {len(self.frame_paths[name])}")
         if len(self.frame_paths["props"]) != 2:
             raise MissingFramesError("props: expected orange and leaf artwork")
-        self.frames = {
-            state: [tk.PhotoImage(master=self.root, file=str(path)) for path in paths]
-            for state, paths in self.frame_paths.items()
-        }
         self.state = PetState.new(now=self._now())
         self.state = replace(self.state, chase_enabled=self.preferences.chase_enabled,
                              quiet_mode=self.preferences.quiet_mode, work_mode=self.preferences.work_mode)
@@ -260,12 +295,21 @@ class PetWindow:
             self.last_greeting_day = today
         self.animator = (SpriteAnimator(self.frame_paths, self.state.last_interaction_at, smooth_edges=MACOS)
                          if SpriteAnimator else None)
+        self.frames = {}
+        for state, paths in self.frame_paths.items():
+            if self.animator is not None and state != "props":
+                poses = [self.animator.images[state, i] for i in range(len(paths))]
+                self.frames[state] = _SourceFrames(self.root, poses)
+            else:
+                self.frames[state] = [tk.PhotoImage(master=self.root, file=str(path)) for path in paths]
+        if not MACOS:
+            self.root.iconphoto(True, self.frames["idle"][0])
         if self.animator is None:
             LOGGER.warning("Smooth rendering is unavailable. Run Setup-Lulu.cmd to enable it.")
         else:
             self.animator.clips.prepare(INTERACTION_CLIPS)
             self.animator.clips.prepare(("idle-shoulder", "idle-cheek"), frame_limit=238)
-        self.source_frame: tk.PhotoImage | None = None
+        self._source_key: tuple[str, int] | None = None
         self.last_render_request: tuple | None = None
         self.base_frame_at = self.state.last_interaction_at
         self.contact_amount = 1.0
@@ -290,10 +334,12 @@ class PetWindow:
         self.render_photo=None
         self.render_photo_back=None
         self.photo_cache=OrderedDict()
+        self._reused_idle = set()
         self.photo_cache_bytes=0
         self.meal_detail = None
         self.frame_index = 0
         self.drag_offset: tuple[int, int] | None = None
+        self.pointer_press = PointerPress()
         self.drag_start: Point | None = None
         self.drag_active = False
         self.press_zone: HitZone | None = None
@@ -333,7 +379,11 @@ class PetWindow:
         self.frequency_var = tk.StringVar(master=self.root, value=self.interaction_frequency)
         self.rest_pause_var = tk.BooleanVar(master=self.root, value=False)
         from lulu_pet.life_controller import LifeReminderController
-        self.life = LifeReminderController(self, self.state.last_interaction_at, time.time(), clock=clock)
+        # Restore deadlines against one clock sample after loading the art.
+        # The wall clock already includes the time spent building the actor.
+        self.life = LifeReminderController(self, self._now(), time.time(), clock=clock)
+        if self.life.model.rest_enabled:
+            self.work_buddy = replace(self.work_buddy, next_break_at=self.life.model.next_due("rest"))
         self.menu = self._create_context_menu()
 
         # Tk already delivers child events to the toplevel bindtag.
@@ -342,7 +392,12 @@ class PetWindow:
         self.label.bind("<B1-Motion>", self._on_drag)
         self.label.bind("<ButtonRelease-1>", self._on_release)
         bind_context_menu(self.label, self._on_context_menu)
-        self.root.bind("<Escape>", self._on_close)
+        bind_escape(self.root, self.root, self._on_escape)
+        self.game_keys = GameKeys(self.root, self.label, self._game_key, self._refresh_game_hints)
+        if self.root.tk.call("tk", "windowingsystem") == "win32":
+            self.root.bind("<Shift-F10>", self._menu_shortcut)
+            self.root.bind("<App>", self._menu_shortcut)
+        self.root.bind("<Command-comma>" if MACOS else "<Control-comma>", self._settings_shortcut)
 
         self._place_initially(width=width, height=height)
         self.motion = Motion(float(self.root.winfo_x()), float(self.root.winfo_y()))
@@ -357,8 +412,11 @@ class PetWindow:
         if self.closed:
             return
         self.closed = True
+        self.menu.dismiss()
+        self._source_key = None
         for job in (self.frame_job, self.state_job, self.motion_job):
-            self.root.after_cancel(job)
+            if job is not None:
+                self.root.after_cancel(job)
         try:
             self.interaction_timer.set_active(False)
             if self.tray is not None:
@@ -390,6 +448,7 @@ class PetWindow:
                 for job in self.root.tk.splitlist(self.root.tk.call("after", "info")):
                     self.root.tk.call("after", "cancel", job)
                 self.photo_cache.clear()
+                self._reused_idle.clear()
                 self.photo_cache_bytes = 0
                 self.render_photo = None
                 self.render_photo_back = None
@@ -428,6 +487,9 @@ class PetWindow:
 
     def _client_offset(self):
         self.root.update_idletasks()
+        return self._mapped_client_offset()
+
+    def _mapped_client_offset(self):
         if self.root.overrideredirect() or not self.label.winfo_ismapped():
             return Point(self.label.winfo_x(), self.label.winfo_y())
         return Point(self.label.winfo_rootx() - self.root.winfo_x(), self.label.winfo_rooty() - self.root.winfo_y())
@@ -532,11 +594,18 @@ class PetWindow:
         else:
             self.prop_frames=self.frames["props"]
 
-    def _apply_desktop_options(self, percent: int, display_id: str, confined: bool, throwable: bool) -> None:
+    def _apply_desktop_options(self, percent: int, display_id: str, confined: bool, throwable: bool) -> str | None:
+        # A pending presentation can process a monitor change or tray quit.
+        # Read all geometry from the resulting, still-live window.
+        self.root.update_idletasks()
+        if self.closed:
+            return None
+        self.life.close_preview()
         self._stop_dance(self._now())
         self._stop_brush(self._now())
         self._ensure_nest_anchor()
-        old_floor = ground_anchor(Point(self.root.winfo_x(), self.root.winfo_y()), self.render_scale, self._client_offset())
+        offset = self._mapped_client_offset()
+        old_floor = ground_anchor(Point(self.root.winfo_x(), self.root.winfo_y()), self.render_scale, offset)
         if self.nest_phase is not None:
             self.return_target = None
             if self.companion.action == Action.SLEEP:
@@ -546,11 +615,14 @@ class PetWindow:
         self._cancel_fetch(restore=False)
         old=Point(self.root.winfo_x(),self.root.winfo_y())
         old_w,old_h=self.root.winfo_width(),self.root.winfo_height()
-        different=display_id != self.display_id
+        # A display refresh during the idle flush may have removed the
+        # requested destination while Lulu's current screen still exists.
+        display = next((item for item in self.region.displays if item.id == display_id),
+                       self.region.display(self.display_id))
+        different = display.id != self.display_id
         self.size_percent=percent
-        self.display_id=self.region.display(display_id).id
+        self.display_id = display.id
         self.confine_screen,self.allow_throw=confined,throwable
-        display=self.region.display(self.display_id)
         if self.nest_anchor is not None and (different or self.nest_area != display.work):
             self.nest_anchor = map_anchor(self.nest_anchor, self.nest_area, display.work)
             self.nest_display = display.id
@@ -558,7 +630,7 @@ class PetWindow:
         self.render_scale=display.render_scale(percent) if self.animator else 1.0
         width,height=round(192*self.render_scale),round(208*self.render_scale)
         point=(Point(display.work.right-width-120,display.work.bottom-height-120) if different
-               else nest_origin(old_floor, self.render_scale, display.work, self._client_offset()))
+               else nest_origin(old_floor, self.render_scale, display.work, offset))
         point=self.region.clamp(point,width,height,self.display_id)
         self.root.geometry(f"{width}x{height}")
         self.label.configure(width=width,height=height)
@@ -574,11 +646,13 @@ class PetWindow:
         self._update_prop_frames()
         self.last_render_request=None
         self.photo_cache.clear()
+        self._reused_idle.clear()
         self.photo_cache_bytes=0
         self.display_frame=None
         self._show_current_frame()
         self._sync_nest_window()
         self._persist_preferences()
+        return self.display_id
 
     def _refresh_displays(self, now: float) -> None:
         if now < self.next_display_check or self.drag_offset is not None:
@@ -588,16 +662,34 @@ class PetWindow:
         if region.signature != self.region.signature:
             self.region=region
             self._apply_desktop_options(self.size_percent,self.display_id,self.confine_screen,self.allow_throw)
-            if self._settings_visible():self.settings_window.update_displays(self.region,self.display_id)
+            if self._settings_visible():
+                self._sync_settings_displays()
+
+    def _sync_settings_displays(self, *, fit=True):
+        settings = self.settings_window
+        if (settings is not None and settings.window.winfo_exists()
+                and (settings.region != self.region or settings.current_desktop[1] != self.display_id)):
+            if settings.window.state() == "withdrawn" and not self.hidden:
+                # Windows restores a transient's old geometry when its owner
+                # remaps. Remap it before clamping to the remaining work area.
+                settings.window.deiconify()
+            settings.update_displays(self.region, self.display_id, fit=fit)
 
     def _settings_visible(self) -> bool:
         settings=getattr(self,"settings_window",None)
         return bool(settings is not None and settings.window.winfo_exists() and settings.window.winfo_viewable()) or bool(
             getattr(self, "life", None) and self.life.panel_visible())
 
+    def _settings_shortcut(self, _event):
+        if not self.closed and not self.hidden and not self.observation and self.drag_offset is None:
+            self._open_settings()
+            self.settings_window.notebook.focus_set()
+        return "break"
+
     def _open_settings(self, page="appearance") -> None:
         from lulu_pet.settings_window import SettingsWindow
 
+        self._cancel_pointer_press()
         if MACOS:
             from lulu_pet.macos import activate_application
 
@@ -606,11 +698,14 @@ class PetWindow:
         self.life.close_preview()
         self.life.model.interrupt()
         self.life._finish_offer(now)
-        if not self.life.away:
+        if not self.life.away and not self.state.paused:
             self._show_interaction(now, keep_life=True)
+        elif self.game_busy or self.pending_fetch:
+            self._cancel_fetch(restore=False)
         if self.settings_window is not None and self.settings_window.window.winfo_exists():
             self.settings_window.window.deiconify()
             self.settings_window.window.lift()
+            self._sync_settings_displays()
             self.settings_window.select_page(page)
             return
         self.settings_window=SettingsWindow(self.root,self.region,self.size_percent,self.display_id,
@@ -621,22 +716,39 @@ class PetWindow:
                                            on_rest_settings=self._apply_rest_settings,
                                            reminder_options=self.life.model.options, on_reminders=self.life.apply_options,
                                            on_done=self.life.manual_done, on_mute=self.life.set_mute,
+                                           on_resume_rest=self.life.resume_rest,
+                                           calendar_preview=self.life.calendar_preview,
                                            on_back=self.life.return_from_away, on_preview=self.life.open_preview,
                                            behavior=self.preferences.behavior, on_behavior=self._apply_behavior,
                                            modes=self._current_modes(), on_modes=self._apply_modes,
-                                           bond_label=self._bond_label(), on_close=self.life.close_preview,
-                                           on_story=self._play_story_from_settings)
+                                           bond_label=self._bond_label(), on_close=self._settings_closed,
+                                           on_story=self._play_story_from_settings, story_blocker=self._story_blocker,
+                                           asset_root=self.asset_root,
+                                           on_cancel_preview=self.life.close_preview,
+                                           apply_scope=self._settings_batch, initial_page=page)
         self.life.panel = self.settings_window.reminders
-        self.settings_window.select_page(page)
+        self.settings_window.set_save_pending(self._preference_write_pending, protected=self._profile_protected)
         self.life.refresh_panel(now)
 
+    def _settings_closed(self):
+        self.life.close_preview()
+        self.life.panel = None
+        self.settings_window = None
+
     def _current_modes(self):
+        paused = self.paused_before_hide if self.hidden else self.state.paused
         return {"chase": self.state.chase_enabled, "quiet": self.state.quiet_mode,
-                "work": self.state.work_mode, "paused": self.state.paused, "observation": self.observation}
+                "work": self.state.work_mode, "paused": paused, "observation": self.observation}
 
     def _apply_modes(self, values):
-        bindings = {"chase": (self.chase_var, self._toggle_chase), "quiet": (self.quiet_var, self._toggle_quiet),
-                    "work": (self.work_var, self._toggle_work), "paused": (self.paused_var, self._toggle_paused)}
+        if self.hidden and "paused" in values:
+            # Keep the hidden window frozen until restore, but remember
+            # the user's actual choice if Apply overlapped a tray hide.
+            self.paused_before_hide = values["paused"]
+        bindings = {"paused": (self.paused_var, self._toggle_paused),
+                    "chase": (self.chase_var, self._toggle_chase),
+                    "quiet": (self.quiet_var, self._toggle_quiet),
+                    "work": (self.work_var, lambda: self._toggle_work(from_settings=True))}
         for name, (variable, callback) in bindings.items():
             if name in values and values[name] != self._current_modes()[name]:
                 variable.set(values[name])
@@ -657,15 +769,19 @@ class PetWindow:
 
     def _toggle_hidden(self) -> None:
         if not self.hidden:
+            self.menu.dismiss()
+            self._cancel_pointer_press()
             self._stop_toss()
             self._cancel_fetch(restore=False)
             self.paused_before_hide=self.state.paused
+            # The following pause is temporary. The settings editor must
+            # continue comparing drafts with the pre-hide preference.
+            self.hidden = True
             if not self.state.paused:
                 self.paused_var.set(True)
                 self._toggle_paused()
             self.root.withdraw()
             self._sync_nest_window()
-            self.hidden=True
         else:
             self.root.deiconify()
             if MACOS and self.root.overrideredirect():
@@ -675,6 +791,7 @@ class PetWindow:
                 self.paused_var.set(False)
                 self._toggle_paused()
             self._sync_nest_window()
+            self._sync_settings_displays()
 
     def _poll_tray(self) -> None:
         feedback = getattr(self, "task_feedback", None)
@@ -686,6 +803,7 @@ class PetWindow:
             self._restore_interaction()
         if self.tray is None:return
         for command in self.tray.drain():
+            self.menu.dismiss()
             if command == "quit":
                 self.close()
                 return
@@ -696,7 +814,9 @@ class PetWindow:
             elif command == "settings":
                 self._restore_interaction()
                 self._open_settings()
-            elif command == "reminders":self.life.open_panel()
+            elif command == "reminders":
+                self._restore_interaction()
+                self.life.open_panel()
             elif command == "reminder_skip":self.life.respond_all("skip")
             elif command == "reminder_later":self.life.respond_all("later")
             elif command == "reminders_mute":self.life.set_mute(30)
@@ -727,11 +847,11 @@ class PetWindow:
         if enabled == self.observation:
             self.observation_var.set(enabled)
             return
-        self._show_interaction(self._now())
-        if self.label.grab_current() is self.label:
-            self.label.grab_release()
-        self.drag_offset = self.drag_start = None
-        self.drag_active = False
+        self._cancel_pointer_press()
+        if not self.state.paused and not self.life.away:
+            self._show_interaction(self._now())
+        elif enabled and (self.game_busy or self.pending_fetch):
+            self._cancel_fetch(restore=False)
         try:
             set_passthrough(self.root, enabled)
         except OSError:
@@ -758,19 +878,49 @@ class PetWindow:
         else:
             messagebox.showinfo("桌面快捷方式", f"已准备好：\n{path}", parent=self.root)
 
+    @contextmanager
+    def _settings_batch(self):
+        # The same handlers are used by immediate menu actions. When the
+        # settings form applies several of them, persist the final state once.
+        self._defer_preference_write = True
+        try:
+            yield
+        finally:
+            self._defer_preference_write = False
+        if self._preference_write_pending and not self.closed:
+            self._persist_preferences()
+            if self._preference_write_pending:
+                raise PreferencesError("Settings changed in memory only")
+
+    def _set_save_pending(self, pending):
+        self._preference_write_pending = pending
+        if not self.closed and self.settings_window is not None:
+            self.settings_window.set_save_pending(pending, protected=self._profile_protected)
+
     def _persist_preferences(self) -> None:
         if self.settings_path is None:
             return
+        if self._defer_preference_write and not self.closed:
+            self._preference_write_pending = True
+            return
         if getattr(self, "life", None):
             self.preferences = replace(self.preferences, life_reminders=self.life.model.options,
-                                       reminder_state=self.life.model.snapshot(self._now(), time.time()))
+                                       reminder_state=self.life.snapshot(self._now(), time.time()))
+        if self._profile_protected:
+            self._set_save_pending(True)
+            return
         try:
             saved = load_preferences(self.settings_path)
             self.bond = Bond(**{field.name: max(getattr(self.bond, field.name), getattr(saved.bond, field.name))
                                 for field in fields(Bond)})
             self.last_greeting_day = max(filter(None, (self.last_greeting_day, saved.last_greeting_day)), default=None)
-        except PreferencesError:
-            pass
+        except PreferencesError as error:
+            # Once the real settings have loaded, transient I/O failures
+            # can be retried. An unrecognized document must stay intact.
+            self._profile_protected = not isinstance(error.__cause__, OSError)
+            self._set_save_pending(True)
+            LOGGER.warning("Could not verify existing preferences: %s", error)
+            return
         preferences = Preferences(position=self.home_position, chase_enabled=self.state.chase_enabled,
                                   quiet_mode=self.state.quiet_mode, bond=self.bond,
                                   work_mode=self.state.work_mode, break_minutes=self.work_buddy.break_minutes,
@@ -784,10 +934,15 @@ class PetWindow:
                               behavior=self.preferences.behavior)
         try:
             save_preferences(self.settings_path, preferences)
-        except OSError as error:
+        except (OSError, PreferencesError) as error:
+            self._profile_protected = isinstance(error, PreferencesError)
+            self._set_save_pending(True)
             LOGGER.warning("Lulu preferences could not be saved: %s", error)
+        else:
+            self._set_save_pending(False)
 
     def _return_to_corner(self) -> None:
+        self._cancel_pointer_press()
         self._show_interaction(self._now())
         area=self.region.display(self.display_id).work
         width,height=self.root.winfo_width(),self.root.winfo_height()
@@ -798,40 +953,37 @@ class PetWindow:
         self._persist_preferences()
 
     def _create_context_menu(self) -> tk.Menu:
-        menu = tk.Menu(self.root, tearoff=False)
+        menu = PetMenu(self.root, tearoff=False)
         self.interaction_menu = tk.Menu(menu, tearoff=False)
         interaction = self.interaction_menu
         interaction.add_command(label="摸摸噜噜", command=self._pat_from_menu)
         interaction.add_command(label="喂噜噜", command=self._feed_from_menu)
+        self.feed_menu_index = interaction.index("end")
         interaction.add_command(label="让噜噜休息 20 秒", command=self._rest_from_menu)
         interaction.add_command(label="和噜噜击掌", command=self._highfive_from_menu)
         interaction.add_command(label="逗噜噜追一下", command=self._chase_from_menu)
         self.chase_menu_index = interaction.index("end")
-        interaction.configure(postcommand=self._sync_cursor_chase_menu)
+        interaction.configure(postcommand=self._sync_interaction_menu)
         interaction.add_command(label="扶正小橘子", command=self._hat_from_menu)
         interaction.add_command(label="顶小橘子", command=self._balance_from_menu)
         interaction.add_command(label="挠挠小肚子", command=lambda: self._play_from_menu(Action.TICKLE))
         interaction.add_command(label="一起跳个舞", command=lambda: self._play_from_menu(Action.DANCE))
         interaction.add_command(label="扶稳小杯子", command=self._start_cup_story)
+        self.cup_menu_index = interaction.index("end")
         interaction.add_command(label="给你一颗小橘子", command=self._start_gift_story,
                                 state="normal" if GroundGame is not None else "disabled")
+        self.gift_menu_index = interaction.index("end")
         interaction.add_checkbutton(label="梳梳毛", variable=self.brush_var, command=self._toggle_brush)
+        self.brush_menu_index = interaction.index("end")
         interaction.add_checkbutton(label="工作模式右向回蹭用 Gemini", variable=self.gemini_var)
         menu.add_cascade(label="互动", menu=interaction)
         self.games_menu = tk.Menu(menu, tearoff=False)
         games = self.games_menu
-        games.add_command(label="玩丢橘子", command=self._start_fetch,
-                          state="normal" if FetchGame is not None else "disabled")
-        games.add_command(label="玩滚橘子", command=lambda: self._start_fetch("roll"),
-                          state="normal" if FetchGame is not None else "disabled")
-        games.add_command(label="把橘子推给你", command=lambda: self._start_fetch("pass"),
-                          state="normal" if GroundGame is not None else "disabled")
-        games.add_command(label="橘子投篮 · 三投", command=lambda: self._start_fetch("basket"),
-                          state="normal" if FetchGame is not None else "disabled")
-        games.add_command(label="橘子滚准 · 三球", command=lambda: self._start_fetch("precision"))
-        self.precision_menu_index = games.index("end")
+        for mode, label in GAME_CHOICES:
+            games.add_command(label=label, command=lambda choice=mode: self._start_fetch(choice))
+            if mode == "precision":
+                self.precision_menu_index = games.index("end")
         games.configure(postcommand=self._sync_games_menu)
-        games.add_command(label="节奏击掌", command=lambda: self._start_fetch("rhythm"))
         self.cancel_fetch_index = games.index("end") + 1
         games.add_command(label="结束橘子游戏", command=self._cancel_fetch, state="disabled")
         menu.add_cascade(label="橘子游戏", menu=games)
@@ -841,7 +993,7 @@ class PetWindow:
         breaks.add_separator()
         for title, value in (("关闭提醒", 0), ("每 25 分钟", 25), ("每 50 分钟", 50)):
             breaks.add_radiobutton(label=title, value=value, variable=self.break_var, command=self._change_break_interval)
-        breaks.add_command(label="自定义提醒与时长…", command=self.life.open_panel)
+        breaks.add_command(label="自定义提醒与时长…", command=lambda: self.life.open_panel(edit_rest=True))
         breaks.add_command(label="现在一起休息", command=self._start_rest_now)
         breaks.add_checkbutton(label="暂停本次休息陪伴", variable=self.rest_pause_var, command=self._toggle_rest_pause)
         breaks.add_command(label="免打扰30分钟", command=lambda: self.life.set_mute(30))
@@ -877,7 +1029,8 @@ class PetWindow:
         self.nest_menu.add_cascade(label="坐垫配色", menu=colors)
         menu.add_cascade(label="小窝", menu=self.nest_menu)
         settings = tk.Menu(menu, tearoff=False)
-        settings.add_command(label="大小与屏幕设置", command=self._open_settings)
+        settings.add_command(label="大小与屏幕设置", command=self._open_settings,
+                             accelerator="Command+," if MACOS else "Ctrl+,")
         settings.add_command(label="陪伴设置", command=lambda: self._open_settings("companion"))
         settings.add_command(label="回到桌面右下角", command=self._return_to_corner)
         if not MACOS:
@@ -944,7 +1097,7 @@ class PetWindow:
         if getattr(self,"pet_toss",None) is not None:
             self._stop_toss()
         if self.game_busy or self.pending_fetch:
-            self._cancel_fetch(restore=False)
+            self._cancel_fetch(restore=False, paint=False)
         if self.companion.action in BACKGROUND_ACTIONS and not keep_story:
             if (self.companion.action == Action.WORK_NAP
                     and now - self.companion.started_at < 6.3):
@@ -972,7 +1125,7 @@ class PetWindow:
 
     def _toggle_brush(self) -> None:
         now = self._now()
-        if not self.brush_var.get() or self.closed or self.observation or self.companion.action == Action.FEED:
+        if not self.brush_var.get() or self.closed or self.observation or self.companion.meal_in_progress:
             self._stop_brush(now)
             self.brush_var.set(False)
         else:
@@ -1023,19 +1176,20 @@ class PetWindow:
                 or getattr(self, "precision_game", None) is not None
                 or getattr(self, "rhythm_game", None) is not None)
 
+    def _can_start_game(self, mode):
+        if self.closed or self.companion.meal_in_progress:
+            return False
+        if mode == "pass" and GroundGame is None:
+            return False
+        if mode in {"fetch", "roll", "basket"} and FetchGame is None:
+            return False
+        if self.game_busy or self.pending_fetch:
+            return (mode in SWITCHABLE_GAMES and self.pending_fetch_mode in SWITCHABLE_GAMES
+                    and self.pending_fetch_mode != mode)
+        return mode != "precision" or self._precision_layout()[2] is not None
+
     def _start_fetch(self, mode: str = "fetch") -> None:
-        if self.closed or (mode not in {"rhythm", "precision"} and FetchGame is None):
-            return
-        orange_modes = {"fetch", "roll", "pass", "basket"}
-        if self.game_busy:
-            if mode not in orange_modes or self.pending_fetch_mode not in orange_modes:
-                return
-            if self.pending_fetch_mode == mode:
-                return
-            self._cancel_fetch(restore=False)
-        if self.companion.action == Action.FEED:
-            return
-        if self.pending_fetch and self.pending_fetch_mode == mode:
+        if not self._can_start_game(mode):
             return
         now = self._now()
         offered = self.companion.action == Action.INVITE_PLAY
@@ -1066,8 +1220,10 @@ class PetWindow:
         self._begin_fetch(now, offered, mode, offered_from=offered_from)
 
     def _show_fetch_pending(self, mode: str) -> None:
+        if self.rest_window is not None:
+            self.rest_window.hide()
         self.games_menu.entryconfigure(self.cancel_fetch_index, state="normal")
-        if mode in {"fetch", "roll", "pass", "basket"}:
+        if mode in SWITCHABLE_GAMES:
             self._show_game_hint("噜噜在准备", "醒来或收好手上的东西后开始。", dismiss=True)
 
     def _cancel_story(self, now):
@@ -1081,8 +1237,22 @@ class PetWindow:
         self.story_manual = False
         self.cup_reply_press = False
 
+    def _story_blocker(self, name):
+        if self.closed:
+            return "噜噜正在休息"
+        if self.observation:
+            return "先关闭纯观赏并应用设置，再和噜噜互动"
+        if self.companion.meal_in_progress:
+            return "噜噜正在吃饭，吃完就能互动了"
+        if name == "cup" and (self.companion.action in CUP_STORY_ACTIONS
+                              or self.companion.wake_into in CUP_STORY_ACTIONS):
+            return "噜噜已经在扶杯子了"
+        if name == "gift" and not self._can_start_gift():
+            return "暂时不能送橘子"
+        return ""
+
     def _start_cup_story(self):
-        if self.closed or self.companion.action in CUP_STORY_ACTIONS or self.companion.action == Action.FEED:
+        if self._story_blocker("cup"):
             return
         now = self._now()
         self._show_interaction(now, duration=0, paint=False)
@@ -1096,12 +1266,23 @@ class PetWindow:
     def _play_story_from_settings(self, name):
         if name not in {"cup", "gift"}:
             return
+        # The pet can start eating between two settings refreshes. A rejected
+        # request must not discard an editor full of unapplied changes.
+        if self._story_blocker(name):
+            if self.settings_window is not None:
+                self.settings_window.refresh_stories()
+            return
         if self.settings_window is not None:
             self.settings_window.close()
         self._start_cup_story() if name == "cup" else self._start_gift_story()
 
+    def _can_start_gift(self):
+        return (not self.closed and GroundGame is not None and getattr(self.fetch_game, "mode", None) != "gift"
+                and not self.companion.meal_in_progress and self.companion.action != Action.GIFT_INVITE
+                and self.companion.wake_into != Action.GIFT_INVITE)
+
     def _start_gift_story(self):
-        if self.closed or GroundGame is None or self.fetch_game is not None or self.companion.action in {Action.FEED, Action.GIFT_INVITE}:
+        if not self._can_start_gift():
             return
         now = self._now()
         self._show_interaction(now, paint=False)
@@ -1144,6 +1325,8 @@ class PetWindow:
 
     def _begin_fetch(self, now: float, offered: bool = False, mode: str = "fetch", *,
                      offered_from: Point | None = None) -> None:
+        if self.rest_window is not None:
+            self.rest_window.hide()
         self.pending_fetch_mode = mode
         if self.pending_fetch and self.game_card is not None:
             self.game_card.close()
@@ -1159,17 +1342,23 @@ class PetWindow:
         display=self.region.for_window(origin,self.root.winfo_width(),self.root.winfo_height())
         if mode in {"basket", "rhythm"}:
             actor = Rect(origin.x, origin.y, self.root.winfo_width(), self.root.winfo_height())
-            self.game_card = GameCard(self.root, display.work, actor, stable_layout=(mode == "basket"))
+            try:
+                self.game_card = GameCard(self.root, display.work, actor, stable_layout=True)
+            except (OSError, tk.TclError):
+                LOGGER.exception("Could not open the game card")
+                self._cancel_fetch(restore=False)
+                return
             if mode == "basket":
                 self.basket_game = BasketGame(Hoop.on_display(display.work, origin, self.render_scale))
                 try:
                     self.hoop_window = HoopWindow(self.root, self.basket_game.hoop, TRANSPARENT_COLOR)
-                except (ImportError, OSError):
+                except (ImportError, OSError, tk.TclError):
                     LOGGER.exception("Could not open a click-through hoop")
                     self._cancel_fetch(restore=False)
                     return
             else:
                 self.rhythm_game = RhythmGame(now)
+                self.game_card.targets = (self.rhythm_game.palm_bounds(actor),)
                 self.companion = begin(self.companion, Action.NONE, now)
                 self.games_menu.entryconfigure(self.cancel_fetch_index, label="结束节奏击掌", state="normal")
                 self._sync_minigames(now)
@@ -1230,6 +1419,15 @@ class PetWindow:
                                         self._grab_toy, self._drag_toy, self._release_toy, self._cancel_fetch,
                                         rotation_frames, free_drag=free_drag, owned=True,
                                         on_drag_cancel=self._abort_toy_drag)
+        if self.basket_game is not None:
+            hoop = self.basket_game.hoop
+            center = self.fetch_game.initial_ball
+            half = side // 2
+            self.game_card.targets = (
+                Rect(center.x - half, center.y - half, side, side),
+                Rect(hoop.x - hoop.width // 2, hoop.y - hoop.width // 2, hoop.width, hoop.width),
+                Rect(hoop.x - half, hoop.y - round(35*self.render_scale) - half, side, side),
+            )
         self.games_menu.entryconfigure(self.cancel_fetch_index, state="normal")
         self._sync_minigames(now)
         self._show_current_frame()
@@ -1238,7 +1436,19 @@ class PetWindow:
             floor = (round(game.roll_y + game.radius) if mode in {"roll", "pass"} else None)
             self.toy_window.show(game.ball_position, floor=floor)
 
-    def _cancel_fetch(self, restore: bool = True) -> None:
+    def _settle_game(self, now):
+        self.state = replace(self.state, mood=PetMood.IDLE, last_interaction_at=now)
+        self.happy_until = 0.0
+        self.companion = postpone_habits(begin(self.companion, Action.NONE, now), now)
+        self.work_buddy = self.work_buddy.postpone(now)
+
+    def _discard_cancelled_pose(self, now):
+        if self.animator is not None:
+            self.animator.discard_cancelled_pose(now)
+        self.last_render_request = self.display_frame = None
+
+    def _cancel_fetch(self, restore: bool = True, *, paint: bool = True) -> None:
+        preparing = self.pending_fetch
         self.pending_fetch = False
         self.pending_fetch_offered = False
         self.fetch_invite_frame = None
@@ -1246,15 +1456,17 @@ class PetWindow:
         game = self.fetch_game
         minigame = self._close_minigames()
         self.games_menu.entryconfigure(self.cancel_fetch_index, label="结束橘子游戏", state="disabled")
+        # The resume path advances animation timestamps by the entire pause.
+        # Any new timestamps created while frozen must use that same clock.
+        now = self.paused_at if self.paused_at is not None else self._now()
+        if minigame or game is not None or (preparing and self.companion.action == Action.NONE):
+            self._settle_game(now)
         if game is None:
-            if minigame:
-                self.companion = begin(self.companion, Action.NONE, self._now())
-                self.companion = postpone_habits(self.companion, self._now())
             return
         ground = GroundGame is not None and isinstance(game, GroundGame)
         gift = ground and game.mode == "gift"
         if self.animator is not None and not (gift and not game.active):
-            self.animator.finish_ground(self._now())
+            self.animator.finish_ground(now)
         game.cancel()
         self.fetch_game = None
         self.gift_art = None
@@ -1267,14 +1479,14 @@ class PetWindow:
             self.return_target = game.origin
             self.ambient_motion.returning_home = not is_near(
                 Point(round(self.motion.x), round(self.motion.y)), game.origin, radius=2)
-        self.companion = begin(self.companion, Action.NONE, self._now())
-        if gift and self.gift_hit is not None:
-            # Remove the fruit on this command even when the playback clock is paused.
+        if self.state.paused or (gift and self.gift_hit is not None):
+            # Removing a game must also remove its painted prop while paused.
             self.gift_hit = None
             self.last_render_request = None
             if self.state.paused:
-                self.display_frame = None
-            self._show_current_frame()
+                self._discard_cancelled_pose(now)
+            if paint:
+                self._show_current_frame()
 
     def _close_minigames(self) -> bool:
         has_minigame = any(getattr(self, name, None) is not None
@@ -1300,23 +1512,14 @@ class PetWindow:
         floor = ground_anchor(origin, self.render_scale, offset).y
         return work, actor, RollLane.on_display(work, actor, floor, self.render_scale)
 
-    def _sync_precision_menu(self) -> None:
-        _, _, lane = self._precision_layout()
-        self.games_menu.entryconfigure(self.precision_menu_index, state="normal" if lane else "disabled")
-
     def _sync_games_menu(self) -> None:
-        self._sync_precision_menu()
         busy = self.game_busy or self.pending_fetch
-        modes = ("fetch", "roll", "pass", "basket")
-        labels = ("玩丢橘子", "玩滚橘子", "把橘子推给你", "橘子投篮 · 三投")
-        for index, (mode, label) in enumerate(zip(modes, labels)):
+        for index, (mode, label) in enumerate(GAME_CHOICES):
             selected = busy and self.pending_fetch_mode == mode
             if selected:
                 label += "（准备中）" if self.pending_fetch else "（进行中）"
-            available = GroundGame is not None if mode == "pass" else FetchGame is not None
-            blocked = (busy and self.pending_fetch_mode not in modes) or self.companion.action == Action.FEED
             self.games_menu.entryconfigure(index, label=label,
-                                           state="normal" if available and not (selected or blocked) else "disabled")
+                                           state="normal" if self._can_start_game(mode) else "disabled")
         self.games_menu.entryconfigure(self.cancel_fetch_index, state="normal" if busy else "disabled")
 
     def _begin_precision(self, now: float) -> None:
@@ -1327,7 +1530,12 @@ class PetWindow:
         self.precision_game = PrecisionRoll(lane, now)
         self.gaze = Gaze()
         try:
-            self.game_card = GameCard(self.root, work, actor)
+            self.game_card = GameCard(self.root, work, actor, stable_layout=True)
+            first = lane.start.x - lane.direction * lane.pull_limit
+            last = lane.start.x + lane.direction * lane.distance
+            pad = round(lane.radius + 4)
+            self.game_card.targets = (Rect(round(min(first, last)) - pad, lane.start.y - pad,
+                                           round(abs(first - last)) + 2*pad, 2*pad),)
             self.roll_target_window = RollTargetWindow(self.root, TRANSPARENT_COLOR)
             if self.precision_toy is None:
                 fruit = self.prop_frames[0]
@@ -1341,7 +1549,7 @@ class PetWindow:
                                                            master=self.root))
                 self.precision_toy = ToyWindow(self.root, fruit, TRANSPARENT_COLOR, self._grab_precision,
                                                self._aim_precision, self._release_precision, self._cancel_fetch,
-                                               rotation, free_drag=True)
+                                               rotation, free_drag=True, on_drag_cancel=self._cancel_precision_aim)
             self.games_menu.entryconfigure(self.cancel_fetch_index, state="normal")
             self.state = replace(self.state, mood=PetMood.IDLE)
             self.companion = begin(self.companion, Action.NONE, now)
@@ -1353,12 +1561,28 @@ class PetWindow:
 
     def _grab_precision(self, point: Point) -> bool:
         game = self.precision_game
-        return game is not None and game.grab(self._now(), point)
+        if game is None:
+            return False
+        now = self._now()
+        grabbed = game.grab(now, point)
+        self._sync_minigames(now)
+        return grabbed and self.precision_game is game
 
     def _aim_precision(self, point: Point) -> None:
         if self.precision_game is not None:
             self.precision_game.drag(point)
             self.precision_toy.follow_drag(self.precision_game.ball_position)
+            if self.game_card is not None:
+                game = self.precision_game
+                self.game_card.power(game.power, game.minimum_pull/game.lane.pull_limit)
+
+    def _cancel_precision_aim(self) -> None:
+        game = self.precision_game
+        if game is not None and game.phase == RollPhase.AIM:
+            now = self._now()
+            game.cancel_aim(now)
+            self._paint_precision()
+            self._sync_minigames(now)
 
     def _release_precision(self, point: Point) -> None:
         game = self.precision_game
@@ -1372,6 +1596,8 @@ class PetWindow:
 
     def _paint_precision(self) -> None:
         game = self.precision_game
+        if game.phase == RollPhase.CLOSED:
+            return
         center, half = game.target
         self.roll_target_window.show(center, half, game.lane.start.y, game.lane.radius,
                                      game.phase == RollPhase.FEEDBACK and game.hit)
@@ -1396,26 +1622,15 @@ class PetWindow:
         if game.phase != previous and game.phase != RollPhase.CLOSED:
             self._sync_minigames(now)
 
-    def _restart_precision(self) -> None:
-        self._cancel_fetch(restore=False)
-        self._start_fetch("precision")
-
-    def _restart_basket(self) -> None:
-        self._cancel_fetch(restore=False)
-        now = self._now()
-        if self.animator is not None:
-            self.animator.finish_ground(now)
-        self._begin_fetch(now, mode="basket")
-
     def _show_game_hint(self, title: str, detail: str, *, dismiss: bool = False) -> None:
-        if self.game_card is None:
-            origin = Point(self.root.winfo_x(), self.root.winfo_y())
-            actor = Rect(origin.x, origin.y, self.root.winfo_width(), self.root.winfo_height())
-            work = self.region.for_window(origin, actor.width, actor.height).work
-            self.game_card = GameCard(self.root, work, actor)
         try:
+            if self.game_card is None:
+                origin = Point(self.root.winfo_x(), self.root.winfo_y())
+                actor = Rect(origin.x, origin.y, self.root.winfo_width(), self.root.winfo_height())
+                work = self.region.for_window(origin, actor.width, actor.height).work
+                self.game_card = GameCard(self.root, work, actor)
             self.game_card.show(title, detail, (("结束", self._cancel_fetch),) if dismiss else ())
-        except OSError:
+        except (OSError, tk.TclError):
             LOGGER.exception("Could not show the game hint")
             self._cancel_fetch(restore=False)
 
@@ -1423,91 +1638,274 @@ class PetWindow:
         game = self.fetch_game
         if self.basket_game is not None or self.pending_fetch or game is None:
             return
-        if isinstance(game, FetchGame) and game.mode == "fetch" and game.phase == FetchPhase.READY:
-            if now - game.phase_at < 4:
-                self._show_game_hint("玩丢橘子", "拖住橘子，甩动后松手。噜噜会捡回来。")
+        if isinstance(game, FetchGame) and game.mode == "fetch":
+            keyboard = self.game_keys.focused() and not self.state.paused
+            if game.phase == FetchPhase.READY and now - game.phase_at < 4:
+                detail = ("拖动橘子甩出去，或按空格轻抛。" if keyboard
+                          else "拖住橘子，甩动后松手。噜噜会捡回来。")
+                self._show_game_hint("玩丢橘子", detail)
                 return
-        elif isinstance(game, GroundGame) and game.mode == "pass" and game.phase == GroundPhase.WAIT:
-            self._show_game_hint("把橘子推给你", "点一下橘子，推回给噜噜。")
+            if game.phase == FetchPhase.DELIVER and keyboard:
+                self._show_game_hint("橘子捡回来啦", "按空格收下，或拖动橘子再丢。")
+                return
+        elif self._passing_orange() and game.phase == GroundPhase.WAIT:
+            if self.state.paused:
+                detail = "已暂停。点橘子可继续并推回。"
+            elif self.game_keys.focused():
+                detail = "点橘子或按空格，推回给噜噜。"
+            else:
+                detail = "点一下橘子，推回给噜噜。"
+            self._show_game_hint(f"把橘子推给你 · {game.round_index+1}/3", detail)
             return
         if self.game_card is not None:
             self.game_card.close()
             self.game_card = None
 
-    def _retry_rhythm(self) -> None:
+    def _replay_minigame(self) -> None:
+        """Return and the card button must honor the same displayed result and deadline."""
+        card = self.game_card
+        if card is None or not card.replay_action or self.drag_offset is not None:
+            return
         now = self._now()
-        if self.rhythm_game is not None and self.rhythm_game.retry(now):
+        self._sync_minigames(now)
+        if self.game_card is not card or not card.replay_action:
+            return
+        if self.precision_game is not None:
+            self._cancel_fetch(restore=False)
+            self._start_fetch("precision")
+        elif self.basket_game is not None:
+            self._cancel_fetch(restore=False)
+            if self.animator is not None:
+                self.animator.finish_ground(now)
+            self._begin_fetch(now, mode="basket")
+        elif self.rhythm_game is not None:
+            if not self.rhythm_game.retry(now):
+                self._settle_game(now)
+                self.rhythm_game = RhythmGame(now)
             self._sync_minigames(now)
             self._show_current_frame()
 
+    def _rhythm_input(self, now, point=None):
+        game = self.rhythm_game
+        previous = game.phase
+        hit = game.beat(now) if point is None else game.press(now, *point)
+        if hit or previous != game.phase:
+            self._sync_minigames(now)
+            self._show_current_frame()
+
+    def _passing_orange(self):
+        return GroundGame is not None and isinstance(self.fetch_game, GroundGame) and self.fetch_game.mode == "pass"
+
+    def _hand_game(self):
+        return self.basket_game is None and getattr(self.fetch_game, "mode", None) in {"fetch", "pass"}
+
+    def _orange_space(self):
+        if self.pending_fetch:
+            return self.pending_fetch_mode in {"fetch", "pass"}
+        if not self._hand_game():
+            return False
+        # Consume early presses too. A held key must not act on the next
+        # waiting pose, the returned fruit, or the end of a mouse drag.
+        if self.state.paused or self.drag_offset is not None:
+            return True
+        game = self.fetch_game
+        if self._passing_orange():
+            if game.phase == GroundPhase.WAIT:
+                self._grab_toy(game.ball_position)
+        elif game.phase in {FetchPhase.READY, FetchPhase.DELIVER}:
+            # Reuse the same zero-travel tap as a click. No pointer capture
+            # is needed for either the short throw or the handoff.
+            ball = game.ball_position
+            if self._grab_toy(ball):
+                self._release_toy(ball)
+                if self.fetch_game is game:
+                    self._advance_fetch(self._now(), 0)
+        return True
+
+    def _game_key(self, key):
+        card = self.game_card
+        # GameKeys accepts events only from the focused pet. The settings
+        # editor can stay open with unsaved changes while Lulu has focus.
+        if self.closed or self.hidden or self.observation or self.menu.winfo_ismapped():
+            return False
+        if key == "space" and self._orange_space():
+            return True
+        if card is None or not self.game_busy or self.state.paused:
+            return False
+        if self.drag_offset is not None:
+            # Consume the press so a held Space cannot fire just after release.
+            return True
+        now = self._now()
+        game = self.precision_game
+        if key == "Return":
+            action = card.replay_action
+            if action:
+                action()
+            return True
+        if game is not None and key in {"space", "Up", "Down"}:
+            if key == "space":
+                changed = game.launch_from_keys(now)
+            else:
+                changed = game.adjust_power(now, 1 if key == "Up" else -1)
+            if changed or game.phase == RollPhase.CLOSED:
+                self._paint_precision()
+                self._sync_minigames(now)
+            return True
+        if self.basket_game is not None and (key in ARROW_STEPS or key == "space"):
+            game = self.fetch_game
+            if game is None or self._finish_expired_fetch(now):
+                return True
+            moved = game.drop_basket(now) if key == "space" else game.aim_basket(now, *ARROW_STEPS[key])
+            if moved:
+                self.toy_window.show(game.ball_position)
+                self._sync_minigames(now)
+            return True
+        if key == "space" and self.rhythm_game is not None:
+            self._rhythm_input(now)
+            return True
+        return False
+
     def _sync_minigames(self, now: float) -> None:
-        card = getattr(self, "game_card", None)
-        if card is None:
+        # The context menu suspends motion, but the displayed turn can
+        # still expire. Reuse the usual return-home and overlay cleanup.
+        if self._finish_expired_fetch(now):
             return
+        if getattr(self, "game_card", None) is None:
+            return
+        if self.rhythm_game is not None:
+            self.rhythm_game.advance(now)
+        basket = self.basket_game
+        if ((self.precision_game is not None and self.precision_game.expire(now))
+                or (basket is not None and basket.result_until is not None and now >= basket.result_until)
+                or (self.rhythm_game is not None and self.rhythm_game.phase == RhythmPhase.CLOSED)):
+            self._cancel_fetch(restore=False)
+            return
+        self._paint_game_card(now)
+
+    def _refresh_game_hints(self):
+        # A native FocusIn may arrive after the click handler. Update the
+        # displayed instructions without advancing a demo or a shot.
+        if self.closed:
+            return
+        if self._hand_game():
+            self._sync_orange_hint(self.paused_at if self.paused_at is not None else self._now())
+        elif self.game_card is not None and self.game_card.key is not None:
+            self._paint_game_card(self._now())
+
+    def _paint_game_card(self, now: float) -> None:
+        card = self.game_card
+        compact = None
         dismiss = (("结束", self._cancel_fetch),)
         basket = self.basket_game
         rhythm = self.rhythm_game
         precision = getattr(self, "precision_game", None)
+        keyboard = self.game_keys.focused()
         if precision is not None:
+            if precision.phase == RollPhase.AIM:
+                card.power(precision.power, precision.minimum_pull/precision.lane.pull_limit)
+            else:
+                current = len(precision.results) if precision.phase in (RollPhase.READY, RollPhase.ROLL) else None
+                card.progress(precision.shots_per_round, precision.results, current)
             if precision.phase == RollPhase.RESULTS:
-                title, detail = f"滚准结束 · {precision.score} / {precision.shots_per_round} 球", "球完整停在框里才得分。"
-                buttons = (("再来一局", self._restart_precision),) + dismiss
+                title, detail = f"滚准结束 · {precision.score} / {precision.shots_per_round} 球", "整颗停在框里才得分。"
+                buttons = (("再来一局", self._replay_minigame),) + dismiss
             else:
                 title = f"橘子滚准 · 第 {precision.shot} / {precision.shots_per_round} 球 · 得分 {precision.score}"
                 side = "左" if precision.lane.direction > 0 else "右"
-                if precision.phase == RollPhase.ROLL:
-                    detail = "等橘子停稳。"
+                if precision.phase == RollPhase.AIM and precision.keyboard_aim and not keyboard:
+                    detail = f"已保留 {round(precision.power*100)}% 力道。\n点噜噜或拖橘子继续。"
+                elif precision.phase == RollPhase.AIM and precision.keyboard_aim:
+                    detail = (f"力道 {round(precision.power*100)}% · ↑ 加力  ↓ 减力\n"
+                              + ("按空格出手。" if precision.pull >= precision.minimum_pull else "加力过白线再出手。"))
+                elif precision.phase == RollPhase.AIM:
+                    detail = f"往{side}拉，拉得越远力越大。\n未过白线松手，不计次数。"
+                elif precision.phase == RollPhase.ROLL:
+                    detail = f"这一球用了 {round(precision.power*100)}% 力道。\n等橘子停稳再看结果。"
                 elif precision.phase == RollPhase.FEEDBACK:
-                    detail = "停进框了！" if precision.hit else "没停进框。"
+                    if precision.hit:
+                        detail = "整颗橘子都在框里，得一分！"
+                    elif precision.stop_offset < 0:
+                        detail = "还差一点，橘子没滚够远。"
+                    else:
+                        detail = "力道大了些，橘子滚过了框。"
                 else:
-                    detail = f"把橘子往{side}拉，松手滚向蓝框。拉得越远，滚得越远。"
+                    detail = (f"往{side}拉再松手，整颗进框。\n↑↓ 调力，空格出手。" if keyboard else
+                              f"把橘子往{side}拉，再松手。\n整颗停在蓝框里才得分。")
                 buttons = dismiss
         elif basket is not None:
+            card.progress(basket.shots_per_round, basket.results, len(basket.results))
             if basket.result_until is not None:
-                if now >= basket.result_until:
-                    self._cancel_fetch(restore=False)
-                    return
                 title = f"投篮结束 · {basket.score} / 3 球"
-                detail = "再投三球，或收起篮筐。"
-                buttons = (("再来一局", self._restart_basket),) + dismiss
+                detail = "想再投三球吗？"
+                compact = ((f"{basket.score}/3", "命中") if card.narrow else
+                           (f"投中 {basket.score}/3", "回车重开" if keyboard else "再来吗？"))
+                buttons = (("再来一局", self._replay_minigame),) + dismiss
             else:
                 shot = basket.shots if basket.in_flight else basket.shots + 1
                 title = f"橘子投篮 · 第 {shot} / 3 投 · {basket.score} 球"
-                detail = ("进球！噜噜正在把橘子捡回。" if basket.hit else "噜噜会捡回这一球。") if basket.in_flight else (
-                    "把橘子拖到篮圈上方。\n松手后下落入篮才得分。")
+                detail, hint = self._basket_instructions(basket, keyboard, card.narrow)
+                compact = (f"第{shot}投·{basket.score}分" if card.narrow else f"投篮 {shot}/3 · {basket.score} 分", hint)
                 buttons = dismiss if not basket.in_flight else ()
         elif rhythm is not None:
-            rhythm.advance(now)
             phase = rhythm.phase
-            if phase == RhythmPhase.CLOSED:
-                self._cancel_fetch(restore=False)
-                return
             buttons = dismiss
+            beat = rhythm.demo_beat(now) if phase == RhythmPhase.DEMO else None
+            current = beat-1 if beat else rhythm.hits if phase == RhythmPhase.INPUT else None
+            card.progress(rhythm.beats, (True,)*rhythm.hits, current)
             if phase == RhythmPhase.DEMO:
-                beat = rhythm.demo_beat(now)
                 title = f"示范 · {rhythm.beats} 拍"
-                detail = "看噜噜抬掌。" if beat is None else f"看噜噜抬掌 · 第 {beat} 拍"
+                detail = "先看噜噜抬掌，记住间隔。" if beat is None else f"第 {beat} 拍 · 先看示范"
             elif phase == RhythmPhase.INPUT:
                 title = f"轮到你 · {rhythm.hits} / {rhythm.beats} 拍"
-                detail = "点掌心开始，按刚才的节奏继续。"
+                if keyboard:
+                    detail = "跟着节拍点掌心或按空格。"
+                else:
+                    detail = "点掌心开始，跟着刚才的节奏。" if not rhythm.hits else "继续点掌心，保持刚才的节奏。"
             elif phase == RhythmPhase.NEXT:
                 title = f"这一轮完成 · {rhythm.beats} 拍"
                 detail = "下一轮马上开始。"
             elif phase == RhythmPhase.MISSED:
-                title, detail = "这一拍没跟上", "再看一次示范，或结束。"
+                title, detail = "这一拍没跟上", "再看一遍示范吧。"
                 if rhythm.retry_available:
-                    buttons = (("再试一次", self._retry_rhythm),) + dismiss
+                    buttons = (("再试一次", self._replay_minigame),) + dismiss
                 else:
-                    detail = "可以结束后，从菜单开新一局。"
+                    detail = "可以从两拍重新来。"
+                    buttons = (("再来一局", self._replay_minigame),) + dismiss
             else:
                 title, detail = "完成四拍", "最后一轮完成了。"
+                buttons = (("再来一局", self._replay_minigame),) + dismiss
         else:
             return
+        if keyboard and len(buttons) > 1:
+            again = "重试" if rhythm and rhythm.retry_available and rhythm.phase == RhythmPhase.MISSED else "重开"
+            detail += f"\n回车{again} · Esc 结束"
         try:
-            card.show(title, detail, buttons)
-        except OSError:
+            card.show(title, detail, buttons, compact=compact)
+        except (OSError, tk.TclError):
             LOGGER.exception("Could not show a nonactivating game card")
             self._cancel_fetch(restore=False)
+
+    def _basket_instructions(self, basket, keyboard, narrow):
+        if basket.in_flight:
+            if basket.hit:
+                return "进球！噜噜正在把橘子捡回。", "进球啦！"
+            return "噜噜会捡回这一球。", "等噜噜捡回来"
+        game = self.fetch_game
+        if not game or game.phase != FetchPhase.READY or not keyboard:
+            if game and game.basket_aim and game.phase == FetchPhase.READY:
+                return "位置已保留。\n点噜噜或拖橘子继续。", "点噜噜接着投"
+            return "拖到篮圈上方松手。\n整颗落入才得分。", "拖到篮圈上方" if narrow else "拖到篮圈上方松手"
+        if not game.basket_aim:
+            return "拖到篮圈上方松手。\n也可用方向键和空格。", "方向键+空格" if narrow else "方向键移动，空格松手"
+        if game.over_basket:
+            return "对准了！\n按空格松手。", "空格松手" if narrow else "对准了，空格松手"
+        if game.ball_position.y >= basket.hoop.y:
+            hint, short = "按 ↑ 抬到篮圈上方。", "↑ 向上移"
+        elif game.ball_position.x < basket.hoop.x:
+            hint, short = "按 → 向右对准篮圈。", "→ 向右移"
+        else:
+            hint, short = "按 ← 向左对准篮圈。", "← 向左移"
+        return hint + "\n方向键移动，空格松手。", short if narrow else hint
 
     def _rhythm_press(self, event: tk.Event) -> bool:
         rhythm = getattr(self, "rhythm_game", None)
@@ -1516,10 +1914,16 @@ class PetWindow:
         x = event.x_root - self.label.winfo_rootx()
         y = event.y_root - self.label.winfo_rooty()
         if self._opaque_at(x, y):
-            now = self._now()
-            if rhythm.press(now, x / self.label.winfo_width(), y / self.label.winfo_height()):
-                self._sync_minigames(now)
-                self._show_current_frame()
+            if not self.game_keys.focused():
+                focus_on_click(self.label)
+            self._rhythm_input(self._now(), (x / self.label.winfo_width(), y / self.label.winfo_height()))
+        return True
+
+    def _finish_expired_fetch(self, now: float) -> bool:
+        game = getattr(self, "fetch_game", None)
+        if FetchGame is None or not isinstance(game, FetchGame) or self.state.paused or not game.expire(now):
+            return False
+        self._advance_fetch(now, 0)
         return True
 
     def _grab_toy(self, pointer: Point) -> bool:
@@ -1529,12 +1933,17 @@ class PetWindow:
             self.paused_var.set(False)
             self._toggle_paused()
         if GroundGame is not None and isinstance(self.fetch_game, GroundGame):
-            self.fetch_game.tap(self._now())
+            now = self._now()
+            self.fetch_game.tap(now)
+            if self._passing_orange():
+                self._sync_orange_hint(now)
+            return False
+        game, now = self.fetch_game, self._now()
+        if self._finish_expired_fetch(now):
             return False
         if self.basket_game is None and self.fetch_game.delivered and not self.fetch_awarded:
             self.fetch_awarded = True
-            self._record_bond("fetch", self._now())
-        game, now = self.fetch_game, self._now()
+            self._record_bond("fetch", now)
         previous = game.phase
         game.grab(now, pointer)
         dragging = game.phase == FetchPhase.DRAGGING
@@ -1544,7 +1953,9 @@ class PetWindow:
         if dragging and self.animator is not None and (self.fetch_invite_frame is not None or taking_roll):
             self.animator.finish_ground(now)
             self.fetch_invite_frame = None
-        return dragging
+        if dragging and self.basket_game is not None:
+            self._sync_minigames(now)
+        return dragging and self.fetch_game is game
 
     @property
     def gift_region(self) -> tuple[int, int, int, int] | None:
@@ -1559,20 +1970,34 @@ class PetWindow:
 
     def _drag_toy(self, pointer: Point) -> None:
         if self.fetch_game is not None and not self.state.paused:
-            self.fetch_game.drag(self._now(), pointer)
+            now = self._now()
+            self.fetch_game.drag(now, pointer)
+            if not self.fetch_game.active:
+                self._advance_fetch(now, 0)
+                return
             if self.toy_window is not None:
                 self.toy_window.follow_drag(self.fetch_game.ball_position)
 
     def _abort_toy_drag(self) -> None:
-        if isinstance(self.fetch_game, FetchGame):
-            self.fetch_game.abort_drag(self._now())
+        now = self._now()
+        if FetchGame is not None and isinstance(self.fetch_game, FetchGame) and not self._finish_expired_fetch(now):
+            game = self.fetch_game
+            game.abort_drag(now)
+            if game.basket is not None and game.phase == FetchPhase.READY:
+                self.toy_window.show(game.ball_position)
+                self._sync_minigames(now)
 
     def _release_toy(self, pointer: Point) -> None:
-        if self.fetch_game is not None and not self.state.paused:
+        now = self._now()
+        if self.fetch_game is not None and not self.state.paused and not self._finish_expired_fetch(now):
             before = self.fetch_game.round_index
-            self.fetch_game.release(self._now(), pointer)
+            self.fetch_game.release(now, pointer)
             if self.fetch_game.round_index != before:
                 self.fetch_awarded = False
+            if self.basket_game is not None:
+                if self.fetch_game.phase == FetchPhase.READY:
+                    self.toy_window.show(self.fetch_game.ball_position)
+                self._sync_minigames(now)
 
     def _advance_fetch(self, now: float, dt: float) -> None:
         game = self.fetch_game
@@ -1584,6 +2009,8 @@ class PetWindow:
         if game.canvas_gutter:
             position=Point(round(self.motion.x),round(self.motion.y))
         before_phase=game.phase
+        basket = self.basket_game
+        before_hit = basket is not None and basket.hit
         game.advance(now, position)
         if game.phase != FetchPhase.READY:
             self.fetch_invite_frame = None
@@ -1608,6 +2035,7 @@ class PetWindow:
                 self.fetch_game = None
                 self.toy_window.hide()
                 self.basket_game.result_until = now + 9
+                self._settle_game(now)
                 self.companion = begin(self.companion, Action.NOD, now)
                 self._sync_minigames(now)
                 return
@@ -1647,6 +2075,10 @@ class PetWindow:
             self.toy_window.show(ball, game.body.angle if rolling else 0.0, floor=floor)
         else:
             self.toy_window.hide()
+        if basket is not None and (basket.hit != before_hit or
+                                   game.phase == FetchPhase.READY and before_phase != game.phase):
+            # Re-enable the card with the returned orange, in the same Tk turn.
+            self._sync_minigames(now)
         self._sync_orange_hint(now)
 
     def _advance_ground(self, now, dt):
@@ -1687,8 +2119,7 @@ class PetWindow:
     def _feed_from_menu(self, feedback_seconds: float = 1.5) -> None:
         # Both the menu and pouch own the same visible meal or satiety response.
         # Repeated requests must not start a happy animation behind it.
-        underway = (self.companion.action in {Action.FEED, Action.FULL}
-                    or self.companion.action == Action.WAKE and self.companion.wake_into == Action.FEED)
+        underway = self.companion.meal_in_progress or self.companion.action == Action.FULL
         if underway and not self.state.paused:
             return
         now = self._now()
@@ -1724,6 +2155,16 @@ class PetWindow:
                 or is_resting(self.state, now) or self.nest_phase is not None or self.companion.action != Action.NONE):
             return "当前互动还在进行"
         return ""
+
+    def _sync_interaction_menu(self) -> None:
+        meal = self.companion.meal_in_progress
+        for index in range(self.brush_menu_index + 1):
+            if index not in {self.chase_menu_index, self.gift_menu_index, self.cup_menu_index}:
+                self.interaction_menu.entryconfigure(index, state="disabled" if meal else "normal")
+        self.interaction_menu.entryconfigure(self.feed_menu_index, label="喂噜噜（正在吃饭）" if meal else "喂噜噜")
+        self.interaction_menu.entryconfigure(self.cup_menu_index, state="disabled" if self._story_blocker("cup") else "normal")
+        self.interaction_menu.entryconfigure(self.gift_menu_index, state="disabled" if self._story_blocker("gift") else "normal")
+        self._sync_cursor_chase_menu()
 
     def _sync_cursor_chase_menu(self) -> None:
         reason = self._cursor_chase_unavailable(self._now())
@@ -1822,7 +2263,7 @@ class PetWindow:
             return
         now = self._now()
         self._show_interaction(now, paint=False)
-        if self.companion.action != Action.FEED:
+        if not self.companion.meal_in_progress:
             self.companion = self._wake_or_begin(Action.HAT, now)
         self._show_current_frame()
 
@@ -1834,7 +2275,7 @@ class PetWindow:
         return begin(self.companion, action, now)
 
     def _rest_from_menu(self) -> None:
-        if (self.companion.action in {Action.SLEEP, Action.FEED} or self.nest_phase == "going"
+        if (self.companion.meal_in_progress or self.companion.action == Action.SLEEP or self.nest_phase == "going"
                 or self.nest_phase == "resting" and self.companion.action == Action.WAKE):
             return
         self._cancel_fetch(restore=False)
@@ -1866,6 +2307,13 @@ class PetWindow:
         self._persist_preferences()
 
     def _toggle_quiet(self) -> None:
+        if self.state.paused:
+            # Quiet is a preference, not a request to cancel the frozen pose.
+            now = self._now()
+            self.state = set_quiet_mode(self.state, enabled=bool(self.quiet_var.get()), now=now)
+            self.life.tick(now)
+            self._persist_preferences()
+            return
         self._stop_dance(self._now())
         self._stop_brush(self._now())
         if self.quiet_var.get():
@@ -1879,7 +2327,7 @@ class PetWindow:
         now = self._now()
         self.state = set_quiet_mode(self.state, enabled=bool(self.quiet_var.get()), now=now)
         self.life.tick(now)
-        if self.companion.action not in {Action.FEED, Action.SLEEP, Action.REST_CLOSE}:
+        if not self.companion.meal_in_progress and self.companion.action not in {Action.SLEEP, Action.REST_CLOSE}:
             self.companion = begin(self.companion, Action.NONE, now)
         self.companion = postpone_habits(self.companion, now)
         self.work_buddy = replace(self.work_buddy, next_action_at=now + self.frequency.work)
@@ -1892,29 +2340,56 @@ class PetWindow:
         now = self._now()
         paused = bool(self.paused_var.get())
         if paused:
+            if self._cancel_pointer_press():
+                self.paused_var.set(True)
             if self._cancel_idle_performance(now):
                 self._show_current_frame()
-            self._stop_brush(now)
+            if self.brush is not None:
+                painting_brush = self.companion.action in {Action.BRUSH, Action.BRUSH_EXIT}
+                self._stop_brush(now)
+                if painting_brush:
+                    self._discard_cancelled_pose(now)
             if getattr(self, "nest_window", None) is not None:
                 self.nest_window.controls(False)
             self.paused_at = now
             game = getattr(self, "fetch_game", None)
-            if (getattr(self, "basket_game", None) is not None or getattr(self, "rhythm_game", None) is not None
+            if (self.pending_fetch or self.basket_game is not None or self.rhythm_game is not None
                     or getattr(self, "precision_game", None) is not None
                     or FetchGame is not None and isinstance(game, FetchGame) and game.phase == FetchPhase.DRAGGING):
                 self._cancel_fetch()
+                if self.companion.action == Action.NONE:
+                    self._discard_cancelled_pose(now)
         else:
             self._resume_action_clock(now)
+            if self.chase_origin is not None and self.state.mood in {PetMood.CHASE, PetMood.POKE}:
+                self.state = self._end_cursor_chase(self.state, now)
             self.companion = postpone_habits(self.companion, now)
         self.state = set_paused(self.state, paused=paused, now=now)
+        if paused:
+            self._suspend_animation(now)
+        if self._hand_game():
+            self._sync_orange_hint(now)
         self.life.tick(now)
         self.happy_until = now + HAPPY_SECONDS if not self.state.paused else 0.0
         if not paused:
             self.frame_index = 0
         self._show_current_frame()
 
-    def _toggle_work(self) -> None:
+    def _toggle_work(self, *, from_settings=False) -> None:
         changed = self.state.work_mode != bool(self.work_var.get())
+        if from_settings and (self.state.paused or self.life.away):
+            # Editing preferences is not the explicit "陪我工作" menu action.
+            # Retain the frozen pose and start the interval on the paused clock.
+            now = self._now()
+            base = self.paused_at if self.paused_at is not None else now
+            self.state = replace(self.state, work_mode=bool(self.work_var.get()))
+            self.work_started_at = base if self.state.work_mode else None
+            self.work_awarded = False
+            self.work_buddy = replace(WorkBuddy.new(base, self.break_var.get()),
+                                      next_action_at=base + self.frequency.work)
+            self.life.sync_rest(now)
+            self._persist_preferences()
+            return
         self._stop_dance(self._now())
         self._stop_brush(self._now())
         if not self.work_var.get():
@@ -1930,7 +2405,7 @@ class PetWindow:
         self.state = replace(record_interaction(self.state, now), work_mode=bool(self.work_var.get()), mood=PetMood.IDLE)
         self.work_started_at = now if self.state.work_mode else None
         self.work_awarded = False
-        if self.companion.action not in {Action.FEED, Action.SLEEP, Action.REST_CLOSE}:
+        if not self.companion.meal_in_progress and self.companion.action not in {Action.SLEEP, Action.REST_CLOSE}:
             self.companion = begin(self.companion, Action.NONE, now)
         self.work_buddy = WorkBuddy.new(now, self.break_var.get())
         self.work_buddy = replace(self.work_buddy, next_action_at=now + self.frequency.work)
@@ -1949,7 +2424,8 @@ class PetWindow:
 
     def _change_break_interval(self) -> None:
         now = self._now()
-        suspended = getattr(getattr(self, "rest_session", None), "suspended_at", None)
+        rest = getattr(self, "rest_session", None)
+        suspended = rest.suspended_at if rest is not None and rest.work_break else None
         if suspended is None and self.state.paused:
             suspended = self.paused_at
         self.work_buddy = WorkBuddy.new(now if suspended is None else suspended, self.break_var.get())
@@ -1967,8 +2443,9 @@ class PetWindow:
         self._change_break_interval()
 
     def _reset_break_due(self, now):
+        self.life.recover_clock(now)
         rest = self.rest_session
-        base = rest.suspended_at if rest.suspended_at is not None else now
+        base = rest.suspended_at if rest.suspended_at is not None else self.life.model.interval_time(now)
         interval = self.work_buddy.break_minutes
         self.work_buddy = replace(self.work_buddy, next_break_at=base + interval * 60 if interval else None,
                                  next_action_at=now + self.frequency.work)
@@ -1991,9 +2468,9 @@ class PetWindow:
             else:
                 self.companion = begin(self.companion, Action.REST_CLOSE, now)
 
-    def _start_rest_now(self):
+    def _start_rest_now(self, *, work_break=True):
         now = self._now()
-        if (self.companion.action == Action.FEED
+        if (self.companion.meal_in_progress
                 or self.rest_session.phase in {RestPhase.RESTING, RestPhase.FINISH}):
             return
         if self.rest_session.prompt_visible(now):
@@ -2001,33 +2478,47 @@ class PetWindow:
             return
         if self.rest_session.phase == RestPhase.OFFER:
             self._dismiss_rest_offer(now, interrupted=True)
-        if self.rest_session.suspended_at is not None:
+        if work_break and self.rest_pause_var.get():
             self.rest_pause_var.set(False)
             self._toggle_rest_pause()
+        elif self.rest_session.suspended_at is not None:
+            # A movement reminder can start its own timer while the work
+            # reminder remains individually paused.
+            self.rest_session.resume(now)
         self._show_interaction(now, keep_rest=True, paint=False)
-        self.rest_session.start(now, self.rest_minutes)
+        self.rest_session.start(now, self.rest_minutes, work_break=work_break)
         self.companion = self._wake_or_begin(Action.REST_STRETCH, now)
-        self._reset_break_due(now)
+        if work_break:
+            self._reset_break_due(now)
         self._sync_rest_window(now)
         self._show_current_frame()
 
     def _on_rest_choice(self, choice):
         now = self._now()
-        if choice == "start" and self.companion.action == Action.FEED:
+        if choice == "start" and self.companion.meal_in_progress:
+            return
+        if choice in {"pause", "resume", "end"} and self.rest_session.phase != RestPhase.RESTING:
             return
         if choice in {"pause", "resume"}:
+            base = self.paused_at if self.paused_at is not None else now
+            if choice == "pause" and self.rest_session.remaining(base) <= 0:
+                return
+            if not self.rest_session.work_break:
+                if choice == "pause":
+                    self.rest_session.suspend(base)
+                else:
+                    self.rest_session.resume(base)
+                self._sync_rest_window(now)
+                return
             self.rest_pause_var.set(choice == "pause")
             self._toggle_rest_pause()
             return
         if choice == "end":
             self.rest_session.cancel()
-            self._reset_break_due(now)
-            if self.companion.action == Action.SLEEP:
-                self.companion = wake(self.companion, now)
-            elif self.companion.action in {Action.REST_START, Action.REST_STRETCH}:
-                if self.animator is not None:
-                    self.animator.finish_ground(now)
-                self.companion = begin(self.companion, Action.NONE, now)
+            if self.rest_session.work_break:
+                self.rest_pause_var.set(False)
+            self.life.sync_rest(now)
+            self._finish_rest_activity(now)
             self._sync_rest_window(now)
             return
         response = self.rest_session.choose(choice, now, self.rest_minutes)
@@ -2044,16 +2535,53 @@ class PetWindow:
                 self.life.model.align_rest_deadline(snooze)
         self._sync_rest_window(now)
 
+    def _finish_rest_activity(self, now, *, elapsed=False):
+        if self.rest_session.work_break:
+            self._reset_break_due(now)
+        self.state = replace(self.state, last_interaction_at=now)
+        if self.nest_phase == "going" and self.nest_sleep_seconds is None:
+            # Only an unfinished rest trip owns this nap. Once seated, waking
+            # uses the normal bedding and return choreography instead.
+            self.nap_after_return = False
+            origin = self.nest_return_position
+            current = Point(self.root.winfo_x(), self.root.winfo_y())
+            if origin is None or is_near(current, origin, radius=2):
+                self.return_target = None
+                self._cancel_nest_trip()
+            else:
+                self.nest_phase = "returning"
+                self.return_target = self.region.clamp(origin, self.root.winfo_width(), self.root.winfo_height(),
+                                                       self.display_id)
+        if self.companion.action == Action.SLEEP:
+            self.companion = wake(self.companion, now)
+        elif (self.companion.action == Action.WAKE
+              and self.companion.wake_into in {Action.REST_START, Action.REST_STRETCH}):
+            self.companion = replace(self.companion, wake_into=Action.NONE)
+        elif self.companion.action in {Action.REST_START, Action.REST_STRETCH}:
+            if self.animator is not None:
+                self.animator.finish_ground(now)
+            self.companion = begin(self.companion, Action.NONE, now)
+        elif elapsed and self.companion.action == Action.NONE and self.nest_phase != "returning":
+            self.companion = begin(self.companion, Action.WAVE, now)
+        self.companion = postpone_habits(self.companion, now)
+
     def _toggle_rest_pause(self):
         now = self._now()
+        if self.rest_session.phase == RestPhase.RESTING and not self.rest_session.work_break:
+            self.life.sync_rest(now)
+            return
+        # The global resume path shifts the whole rest session. Mark an
+        # overlapping local pause on the session's frozen clock as well.
+        base = self.paused_at if self.paused_at is not None else now
         if self.rest_pause_var.get():
             if self.rest_session.phase == RestPhase.OFFER:
                 self._dismiss_rest_offer(now)
-            self.rest_session.suspend(now)
+            self.rest_session.suspend(base)
         else:
-            delta = self.rest_session.resume(now)
+            delta = self.rest_session.resume(base)
             if self.work_buddy.next_break_at is not None:
                 self.work_buddy = replace(self.work_buddy, next_break_at=self.work_buddy.next_break_at + delta)
+        self.life.sync_rest(now)
         self._sync_rest_window(now)
 
     def _sync_rest_window(self, now):
@@ -2062,24 +2590,31 @@ class PetWindow:
             return
         mode = ("offer" if rest.prompt_visible(now) else
                 "rest" if rest.phase == RestPhase.RESTING else None)
-        if self.hidden or self.state.paused or self.drag_offset is not None or self._settings_visible():
+        if (self.hidden or self.state.paused or self.drag_offset is not None or self._settings_visible()
+                or self.game_busy or self.pending_fetch):
             mode = None
         if mode is None:
             if self.rest_window is not None:
                 self.rest_window.hide()
             return
-        if self.rest_ui_failed:
+        if now < self.rest_ui_retry_at:
             return
         try:
             if self.rest_window is None:
                 from lulu_pet.rest_window import RestWindow
                 self.rest_window = RestWindow(self.root, self._on_rest_choice)
             seconds = max(0, int(rest.remaining(now) + 0.999))
-            title = "一起歇一会儿？" if mode == "offer" else ("休息暂停" if rest.suspended_at is not None else "一起休息") + f" · {seconds//60:02d}:{seconds%60:02d}"
-            self.rest_window.show(mode, title, self.region.display(self.display_id).work, rest.suspended_at is not None)
+            suspended = rest.suspended_at is not None
+            title = "一起歇一会儿？" if mode == "offer" else "休息已暂停" if suspended else "一起休息"
+            duration = rest.rest_until-rest.started_at if rest.rest_until is not None else 0
+            self.rest_window.show(mode, title, self.region.display(self.display_id).work, suspended,
+                                  seconds=seconds, fraction=seconds/duration if duration > 0 else 1.0)
         except (OSError, tk.TclError) as error:
-            self.rest_ui_failed = True
-            LOGGER.warning("Rest controls unavailable: %s", error)
+            self.rest_ui_retry_at = now + 2
+            if self.rest_window is not None:
+                self.rest_window.close()
+                self.rest_window = None
+            LOGGER.warning("Will retry the rest controls: %s", error)
 
     def _tick_rest(self, now):
         rest = getattr(self, "rest_session", None)
@@ -2087,15 +2622,13 @@ class PetWindow:
             return
         if self.state.quiet_mode and rest.phase == RestPhase.OFFER:
             self._dismiss_rest_offer(now)
-        can_finish = (self.fetch_game is None and self.drag_offset is None and not self._settings_visible()
+        can_finish = (not self.game_busy and not self.pending_fetch and self.drag_offset is None and not self._settings_visible()
                       and not self.menu.winfo_ismapped() and self.companion.action in {Action.NONE, Action.SLEEP})
         event = rest.advance(now, can_finish=can_finish)
         if event == "offer_expired":
             self._dismiss_rest_offer(now)
         elif event == "rest_finished":
-            self._reset_break_due(now)
-            self.companion = wake(self.companion, now) if self.companion.action == Action.SLEEP else begin(self.companion, Action.WAVE, now)
-            self.companion = postpone_habits(self.companion, now)
+            self._finish_rest_activity(now, elapsed=True)
         elif rest.should_settle(now) and self.companion.action in {Action.NONE, Action.REST_START, Action.REST_STRETCH}:
             rest.settled = True
             if self.nest_enabled and self.nest_position is not None:
@@ -2104,12 +2637,32 @@ class PetWindow:
                 self.companion = sleep(self.companion, now)
         self._sync_rest_window(now)
 
+    def _suspend_animation(self, now: float) -> None:
+        # Keep the independent state timer for tray commands, reminders and
+        # display changes. The frame job may already be waiting for idle paint.
+        self.interaction_timer.set_active(False)
+        for job in (self.frame_job, self.motion_job):
+            if job is not None:
+                self.root.after_cancel(job)
+        self.frame_job = self.motion_job = None
+        if self.ambient_motion.tracking or self.ambient_motion.far_since is not None:
+            self.ambient_motion.look(now, 0, 0, "quiet", allowed=False, crown=False)
+        self.crown_hover_at = None
+
     def _resume_action_clock(self, now: float) -> None:
         if self.paused_at is not None:
             delta = now - self.paused_at
             self._shift_action_clock(delta)
             self.motion_feel.shift_clock(delta)
             self.paused_at = None
+            # A menu command, a direct touch and restoring the hidden window
+            # all resume here. Never integrate a paused interval as movement.
+            if self.frame_job is None:
+                self.presentation_deadline = time.perf_counter()
+                self.frame_job = self.root.after(FRAME_DELAY_MS, self._advance_frame)
+            if self.motion_job is None:
+                self.last_motion_at = now
+                self.motion_job = self.root.after(MOTION_DELAY_MS, self._advance_motion)
 
     def _shift_action_clock(self, delta: float, presentation: bool = True) -> None:
         self.companion = replace(self.companion, started_at=self.companion.started_at + delta,
@@ -2151,16 +2704,50 @@ class PetWindow:
             return
         if not self._opaque_at(x, y):
             return
+        self._cancel_pointer_press()
+        # Finishing a drag flushes pending Tk geometry and can deliver a
+        # tray command before this click is allowed to continue.
+        if self.closed or self.hidden:
+            return
+        if not self.root.tk.call("focus"):
+            focus_on_click(self.label)
+        self._post_context_menu(event.x_root, event.y_root)
+
+    def _menu_shortcut(self, _event):
+        if not self.closed and not self.hidden and not self.observation and self.drag_offset is None:
+            self._post_context_menu(self.label.winfo_rootx() + self.label.winfo_width() // 2,
+                                    self.label.winfo_rooty() + self.label.winfo_height() // 2)
+        return "break"
+
+    def _post_context_menu(self, x, y):
         self._stop_toss()
         if self._cancel_idle_performance(self._now()):
             self._show_current_frame()
         try:
-            self.menu.tk_popup(event.x_root, event.y_root)
+            self.menu.tk_popup(x, y)
         finally:
-            if not self.closed:
+            if not self.closed and not self.menu.panels:
                 self.menu.grab_release()
 
+    def _begin_grip(self, event, now, zone):
+        self.press_zone = zone
+        if self.pointer_trail is not None:
+            self.pointer_trail = PointerTrail()
+            self.pointer_trail.add(now, Point(event.x_root, event.y_root))
+        self.pressed_at = now
+        self.pointer_press = PointerPress.start(self.label, event)
+        self.drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
+        self.drag_start = Point(event.x_root, event.y_root)
+        self.drag_active = False
+        self.drag_started_at = None
+
     def _on_press(self, event: tk.Event, *, paint_body: bool = True) -> str | None:
+        if self.drag_offset is not None:
+            if self.pointer_press.predates_press(event):
+                return "break"
+            self._cancel_pointer_press()
+            if self.closed or self.hidden:
+                return "break"
         if self._rhythm_press(event):
             return
         now = self._now()
@@ -2177,6 +2764,15 @@ class PetWindow:
             return "break"
         if not self._opaque_at(local_x, local_y):
             return
+        basket = getattr(self, "basket_game", None)
+        if getattr(self, "precision_game", None) is not None or basket is not None or self._hand_game():
+            # A borderless pet has no taskbar button to restore focus. A
+            # plain click resumes keyboard play. Only a real drag takes over.
+            if not self.game_keys.focused():
+                focus_on_click(self.label)
+            self._begin_grip(event, now, None)
+            self._sync_minigames(now)
+            return "break"
         animator = getattr(self, "animator", None)
         pose_token = getattr(animator, "dense_token", None)
         gait = getattr(animator, "gait", None)
@@ -2234,17 +2830,9 @@ class PetWindow:
         self.dance_clap_press = clap
         self.dance_invite_press = invited
         self.body_tap_press = False
-        self.press_zone = zone
         self.ear_press = ear
         self.ear_tap = None
-        if self.pointer_trail is not None:
-            self.pointer_trail=PointerTrail()
-            self.pointer_trail.add(now,Point(event.x_root,event.y_root))
-        self.pressed_at = now
-        self.drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
-        self.drag_start = Point(event.x_root, event.y_root)
-        self.drag_active = False
-        self.drag_started_at = None
+        self._begin_grip(event, now, zone)
         if brush_press:
             brush.press(*body_point)
             self.state = replace(self.state, mood=PetMood.IDLE)
@@ -2330,10 +2918,16 @@ class PetWindow:
         self._show_current_frame()
 
     def _on_drag(self, event: tk.Event) -> None:
+        if self.drag_offset is None or self.drag_start is None or self.pointer_press.predates_press(event):
+            return
+        if self.pointer_press.lost(self._now()):
+            self._cancel_pointer_press()
+            return
+        self._move_pointer(event)
+
+    def _move_pointer(self, event: tk.Event) -> None:
         pointer = Point(event.x_root, event.y_root)
         started_drag = False
-        if self.drag_offset is None or self.drag_start is None:
-            return
         if self.pointer_trail is not None:
             self.pointer_trail.add(self._now(),pointer)
         brush = getattr(self, "brush", None)
@@ -2367,6 +2961,8 @@ class PetWindow:
                     self.head_pointer = pointer
                     self._show_current_frame()
                 return
+            if self.press_zone is None and self.game_busy:
+                self._show_interaction(self._now(), duration=0, paint=False)
             self._stop_dance(self._now())
             self._cancel_story(self._now())
             nest = getattr(self, "nest_window", None)
@@ -2405,17 +3001,15 @@ class PetWindow:
             self.motion_feel.begin_hand(self.pressed_at, self.root.winfo_x() / self.render_scale,
                                         self.root.winfo_y() / self.render_scale, grip)
             self.head_pointer = None
-            if self.companion.action in {Action.PET, Action.RELEASE, Action.CUDDLE, Action.WORK_CUDDLE,
-                                         Action.BOOP, Action.BODY_TAP, Action.PROTECT, Action.CAP_GUARD,
-                                         Action.BALANCE, Action.HIGHFIVE, Action.CONTACT}:
-                self.companion = begin(self.companion, Action.NONE, self.drag_started_at)
-            if self.companion.action in {Action.SLEEP, Action.WAKE} and self.companion.wake_into != Action.FEED:
+            # Only a meal is carried through a lift. A completed drag takes
+            # ownership of the landing, including after a double-click reaction.
+            if not self.companion.meal_in_progress:
                 self.companion = begin(self.companion, Action.NONE, self.drag_started_at)
             self.companion = replace(self.companion, touching_head=False,
-                                     head_clicks=tuple(t for t in self.companion.head_clicks if t != self.pressed_at),
-                                     wake_into=Action.NONE if self.companion.wake_into in {Action.PET, Action.RELEASE, Action.CAP_GUARD, Action.BALANCE}
-                                     else self.companion.wake_into)
-            if self.label.winfo_viewable():
+                                     head_clicks=tuple(t for t in self.companion.head_clicks if t != self.pressed_at))
+            # A real Win32 press already owns capture. Do not release and
+            # reacquire it mid-drag, especially when Esc cancels before up.
+            if self.pointer_press.capture is None and self.label.winfo_viewable():
                 self.label.grab_set()
             self.label.configure(cursor="fleur")
         x = event.x_root - self.drag_offset[0]
@@ -2435,13 +3029,52 @@ class PetWindow:
             self.root.update_idletasks()
             self._show_current_frame()
 
-    def _on_release(self, event: tk.Event) -> None:
+    def _cancel_pointer_press(self) -> bool:
+        """Release the current grip without converting an interruption to a click or a throw."""
+        if self.drag_offset is None:
+            return False
+        self._on_release(None, cancelled=True)
+        return True
+
+    def capture_diagnostics(self):
+        return {**capture_flags(self.label), "outcome": self.pointer_press.outcome}
+
+    def game_diagnostics(self):
+        """Record game progress only in the nonpersistent input test host."""
+        if self.precision_game is not None:
+            game = self.precision_game
+            return {"game_mode": "precision", "game_phase": game.phase.value,
+                    "rounds": game.shots, "score": game.score, "power": round(game.power*100)}
+        if self.rhythm_game is not None:
+            game = self.rhythm_game
+            return {"game_mode": "rhythm", "game_phase": game.phase.value,
+                    "rounds": game.level, "hits": game.hits, "beats": game.beats}
+        game = self.fetch_game
+        if self.basket_game is not None:
+            return {"game_mode": "basket", "game_phase": game.phase.value if game else "results",
+                    "rounds": self.basket_game.shots, "score": self.basket_game.score,
+                    "aiming": bool(game and game.basket_aim), "aligned": bool(game and game.over_basket)}
+        return {"game_mode": game.mode if game else None,
+                "game_phase": game.phase.value if game else None,
+                "rounds": game.round_index if game else 0}
+
+    def _on_release(self, event: tk.Event | None, *, cancelled: bool = False) -> None:
+        if self.drag_offset is None or self.pointer_press.predates_press(event):
+            return
         now = self._now()
-        zone = self.press_zone
+        cancelled = cancelled or self.pointer_press.lost(now, releasing=True)
+        self.pointer_press.outcome = "cancelled" if cancelled else "released"
+        zone = None if cancelled else self.press_zone
         idle_paw_press = getattr(self, "idle_paw_press", False)
         self.idle_paw_press = False
-        if self.drag_offset is not None:
-            self._on_drag(event)
+        if cancelled:
+            self.ear_press = 0
+            self.body_tap_at = None
+            self.body_tap_press = False
+            self.cup_reply_press = self.dance_clap_press = self.dance_invite_press = False
+            self.motion_feel.cancel_body_release()
+        else:
+            self._move_pointer(event)
         if getattr(self, "ear_press", 0) and self.drag_offset is not None and not self.drag_active:
             self.ear_tap = (now, self.ear_press)
         self.ear_press = 0
@@ -2476,13 +3109,14 @@ class PetWindow:
         if self.head_pointer is not None:
             work_touch = self.state.work_mode and not self.state.quiet_mode and self.companion.action == Action.PET
             self.touch_feel.end(now, wait=not work_touch)
-            comfortable = self.companion.action == Action.PET and self.companion.strokes >= 2
+            comfortable = not cancelled and self.companion.action == Action.PET and self.companion.strokes >= 2
             # Preserve a tap completed while the outgoing pose still owns the body.
             delayed_tap = (self.companion.action == Action.PET and self.companion.started_at > now
                            and self.animator is not None and (self.animator.exit_segments
                                or self.animator.exit_endpoint_at is not None or self.animator.gesture_exit))
             tap_start = self.companion.started_at
-            self.companion = release_head(self.companion, now, work_mode=work_touch)
+            self.companion = release_head(self.companion, now, work_mode=work_touch,
+                                          cancelled_press_at=self.pressed_at if cancelled else None)
             short_idle_tap = (idle_paw_press and now - tap_start < .05
                               and not (self.state.quiet_mode or self.preferences.behavior.reduced_motion))
             if (delayed_tap or short_idle_tap) and self.companion.action == Action.RELEASE and self.animator is not None:
@@ -2512,12 +3146,15 @@ class PetWindow:
             self.live_touch.short_landing = (self.live_touch.lift_started_at is not None
                                               and now - self.live_touch.lift_started_at < LiveTouch.LIFT_BLEND)
             self.root.update_idletasks()
+            if self.closed:
+                return
             point=Point(self.root.winfo_x(),self.root.winfo_y())
             size = (self.root.winfo_width(), self.root.winfo_height())
             display = self.region.for_window(point, *size)
             release_scale = display.render_scale(self.size_percent)
             velocity = None
-            if self.allow_throw and PetToss and self.companion.action != Action.FEED and self.pointer_trail is not None:
+            if (not self.state.paused and not cancelled and self.allow_throw and PetToss
+                    and not self.companion.meal_in_progress and self.pointer_trail is not None):
                 velocity = self.pointer_trail.release(now, release_scale)
             setdown = (velocity is None and self.companion.action == Action.NONE and not self.live_touch.short_landing
                        and self.animator is not None
@@ -2530,13 +3167,17 @@ class PetWindow:
                     # owned the sprite. Do not land a lift that never appeared.
                     self.motion_feel.drop_at=None
             # A toss keeps the displayed lift phase, including a regrip already in progress.
-            self._show_interaction(now, duration=0, paint=velocity is None and not setdown)
+            if not self.state.paused:
+                self._show_interaction(now, duration=0, paint=velocity is None and not setdown)
+            changed_screen = display.id != self.display_id
             self.display_id=display.id
             self.home_position=self.region.clamp(point,*size,display.id)
             self._place(self.home_position)
             self.motion=Motion(float(self.home_position.x),float(self.home_position.y))
             if abs(self.render_scale-release_scale)>0.001:
                 self._apply_desktop_options(self.size_percent,display.id,self.confine_screen,self.allow_throw)
+            if changed_screen and self._settings_visible():
+                self._sync_settings_displays(fit=False)
             self._persist_preferences()
             if velocity is not None:
                 area=self.region.display(self.display_id).work
@@ -2574,12 +3215,23 @@ class PetWindow:
         self.companion = begin(self.companion, Action.BODY_TAP, now)
         return True
 
+    def _on_escape(self, event: tk.Event):
+        if self.observation:
+            return "break"
+        if not self._cancel_pointer_press():
+            self._on_close(event)
+        return "break"
+
     def _on_close(self, event: tk.Event) -> None:
         if getattr(self, "brush", None) is not None:
             self._stop_brush(self._now())
             self._show_current_frame()
         elif self.game_busy or self.pending_fetch:
             self._cancel_fetch()
+        elif (self.companion.action == Action.WAKE
+              and self.companion.wake_into in CUP_STORY_ACTIONS | {Action.GIFT_INVITE}):
+            self._cancel_story(self._now())
+            self._show_current_frame()
         elif self.companion.action in CUP_STORY_ACTIONS:
             self._show_interaction(self._now(), duration=0, paint=False)
             self.state = replace(self.state, mood=PetMood.IDLE)
@@ -2604,6 +3256,16 @@ class PetWindow:
         self._persist_preferences()
 
     def _advance_state(self) -> None:
+        # Measuring a window may drain an idle paint. Mark this tick as
+        # running so the frame cannot start a second state loop mid-update.
+        if self.closed or self.state_job is None:
+            return
+        self.state_job = None
+        self._tick_state()
+        if not self.closed:
+            self.state_job = self.root.after(STATE_DELAY_MS, self._advance_state)
+
+    def _tick_state(self) -> None:
         now = self._now()
         self._sync_nest_window()
         if hasattr(self,"tray"):
@@ -2617,7 +3279,6 @@ class PetWindow:
         if self.state.paused or self.drag_offset is not None:
             self._tick_speech(now)
             self._sync_rest_window(now)
-            self.state_job = self.root.after(STATE_DELAY_MS, self._advance_state)
             return
 
         self._tick_rest(now)
@@ -2647,26 +3308,21 @@ class PetWindow:
             self._speech_event("feed_done", now)
         if getattr(self, "life", None) and self.life.away:
             self.state = replace(self.state, mood=PetMood.IDLE, last_interaction_at=now)
-            self.state_job = self.root.after(STATE_DELAY_MS, self._advance_state)
             return
         if getattr(self, "nest_phase", None) is not None:
             self.state = replace(self.state, mood=PetMood.IDLE)
-            self.state_job = self.root.after(STATE_DELAY_MS, self._advance_state)
             return
         if self.pet_toss is not None:
-            self.state_job=self.root.after(STATE_DELAY_MS,self._advance_state)
             return
         animator = getattr(self, "animator", None)
         if (animator is not None and self.companion.action == Action.NONE
                 and (animator.gesture_exit is not None or animator.exit_segments
                      or animator.exit_endpoint_at is not None
                      or (self.pending_fetch and animator.gait.neutral_at > now))):
-            self.state_job=self.root.after(STATE_DELAY_MS,self._advance_state)
             return
         if self.pending_fetch and self.companion.action not in {Action.SLEEP, Action.WAKE, Action.FEED}:
             self._begin_fetch(now, offered=getattr(self,"pending_fetch_offered",False), mode=self.pending_fetch_mode)
         if self.game_busy:
-            self.state_job = self.root.after(STATE_DELAY_MS, self._advance_state)
             return
         if self._settings_visible():
             self.state=replace(self.state,last_interaction_at=now,mood=PetMood.IDLE)
@@ -2683,19 +3339,19 @@ class PetWindow:
                 and not self._settings_visible() and self.rest_session.phase == RestPhase.IDLE):
             self.companion = begin(self.companion, Action.WORK_BREATHE, now)
         if self.companion.action != Action.NONE:
-            self.state_job = self.root.after(STATE_DELAY_MS, self._advance_state)
             return
 
         if self.state.mood == PetMood.HAPPY and now < self.happy_until:
-            self.state_job = self.root.after(STATE_DELAY_MS, self._advance_state)
             return
 
         task_is_visible = getattr(self, "_task_is_visible", None)
         task_visible = (task_is_visible is not None and self.return_target is None
                         and self.state.mood not in {PetMood.CHASE, PetMood.POKE}
                         and task_is_visible(now))
-        next_state = (replace(self.state, mood=PetMood.IDLE, last_interaction_at=now) if task_visible
-                      else advance_emotion(self.state, now=now))
+        resting = (getattr(self, "rest_session", None) is not None
+                   and self.rest_session.phase in {RestPhase.RESTING, RestPhase.FINISH})
+        next_state = (replace(self.state, mood=PetMood.IDLE, last_interaction_at=now)
+                      if task_visible or resting else advance_emotion(self.state, now=now))
         if self.observation:
             next_state = replace(next_state, mood=PetMood.IDLE)
         if self.companion.settled_for == next_state.last_interaction_at:
@@ -2773,12 +3429,25 @@ class PetWindow:
             self.frame_index = 0
             self.base_frame_at = now
         self.state = next_state
-        self.state_job = self.root.after(STATE_DELAY_MS, self._advance_state)
 
     def _advance_motion(self) -> None:
+        if self.closed or self.state.paused:
+            return
+        self.motion_job = None
+        self._tick_motion()
+        # A release can flush a pending frame, which may process a tray
+        # command to pause, restore or close before control returns here.
+        if not self.closed and not self.state.paused and self.motion_job is None:
+            self.motion_job = self.root.after(MOTION_DELAY_MS, self._advance_motion)
+
+    def _tick_motion(self) -> None:
         now = self._now()
         dt = min(0.1, now - self.last_motion_at)
         self.last_motion_at = now
+        if self.drag_offset is not None and self.pointer_press.lost(now):
+            self._cancel_pointer_press()
+            if self.closed or self.state.paused:
+                return
         if not self.state.paused and self.drag_offset is None and not self.menu.winfo_ismapped():
             if self.pet_toss is not None:
                 self.pet_toss.advance(now)
@@ -2807,7 +3476,6 @@ class PetWindow:
                     target = self.return_target
             if (self.nest_phase == "going" and self.animator is not None
                     and (self.animator.gesture_exit or self.animator.exit_segments)):
-                self.motion_job = self.root.after(MOTION_DELAY_MS, self._advance_motion)
                 return
             approach = None
             if cursor is not None and self.state.mood == PetMood.CHASE and not self.game_busy:
@@ -2840,13 +3508,11 @@ class PetWindow:
                     gait = self.animator.gait if self.animator is not None else None
                     # Show the planted arrival before playing the seated clip.
                     if target is not None or (gait is not None and abs(gait.yaw) >= .025):
-                        self.motion_job = self.root.after(MOTION_DELAY_MS, self._advance_motion)
                         return
                     self.nest_phase = "resting"
                     self.companion = sleep(self.companion, now, seconds=self.nest_sleep_seconds)
                 elif self.nest_enabled and self.nest_position is not None:
                     self._begin_nest_rest(now, None)
-                    self.motion_job = self.root.after(MOTION_DELAY_MS, self._advance_motion)
                     return
                 else:
                     self.companion = sleep(self.companion, now)
@@ -2854,7 +3520,6 @@ class PetWindow:
         elif self.ambient_motion.tracking or self.ambient_motion.far_since is not None:
             self.ambient_motion.look(now, 0, 0, "quiet", allowed=False, crown=False)
             self.crown_hover_at = None
-        self.motion_job = self.root.after(MOTION_DELAY_MS, self._advance_motion)
 
     def _can_hover(self, now: float) -> bool:
         return (self.companion.action == Action.NONE and self.state.mood in {PetMood.IDLE, PetMood.WAITING}
@@ -2934,10 +3599,11 @@ class PetWindow:
             self._record_bond("highfive", now)
 
     def _advance_frame(self) -> None:
+        if self.closed:
+            return
         if self.state.paused:
             self.interaction_timer.set_active(False)
-            self.presentation_deadline = time.perf_counter()
-            self.frame_job = self.root.after(FRAME_DELAY_MS, self._advance_frame)
+            self.frame_job = None
             return
 
         now = self._now()
@@ -2971,10 +3637,11 @@ class PetWindow:
         # shared low pose that takes repeated tickles directly into guard.
         if ((self.companion.peek_from_belly or self.companion.action in CUP_STORY_ACTIONS | BELLY_CHAIN
              | {Action.WATER_THANKS, Action.GIFT_INVITE, Action.FEED, Action.FULL})
-                and self.drag_offset is None and now >= self.companion.started_at + action_duration(self.companion)):
+                and self.state_job is not None and self.drag_offset is None
+                and now >= self.companion.started_at + action_duration(self.companion)):
             self.root.after_cancel(self.state_job)
             self._advance_state()
-            if self.closed:
+            if self.closed or self.state.paused:
                 return
         if (getattr(self.fetch_game, "mode", None) == "gift" and self.drag_offset is None
                 and not self.menu.winfo_ismapped()):
@@ -3014,8 +3681,36 @@ class PetWindow:
             mood = PetMood.IDLE.value
         return mood
 
-    def _current_frames(self) -> list[tk.PhotoImage]:
+    @property
+    def source_frame(self) -> tk.PhotoImage | None:
+        if self._source_key is None:
+            return None
+        clip, index = self._source_key
+        return self.frames[clip][index]
+
+    def _current_frames(self) -> Sequence[tk.PhotoImage]:
         return self.frames[self._current_clip()]
+
+    def _cache_photo(self, key, frame, mask, cost, gift_hit, *, idle, single_pose_idle=False):
+        if cost > PHOTO_CACHE_BYTES:
+            return
+        self.photo_cache[key] = frame, mask, cost, gift_hit
+        self.photo_cache_bytes += cost
+        while len(self.photo_cache) > PHOTO_CACHE_LIMIT or self.photo_cache_bytes > PHOTO_CACHE_BYTES:
+            victim = next(iter(self.photo_cache))
+            # Very large sprites fit only a few photos. Keep the existing
+            # recency policy there so the return swing can reuse them.
+            if single_pose_idle and PHOTO_CACHE_LIMIT >= 12 and cost * 12 <= PHOTO_CACHE_BYTES:
+                older = islice(self.photo_cache, len(self.photo_cache) - 1)
+                victim = min(older, key=lambda entry: breath_span(entry[0]), default=victim)
+            elif idle:
+                # A normal breath visits more poses than fit. Prefer photos
+                # used in separate passes, but give the newest eighth of the
+                # cache a chance to be seen again on the way back.
+                older = islice(self.photo_cache, (len(self.photo_cache) - 1) * 7 // 8)
+                victim = next((key for key in older if key not in self._reused_idle), victim)
+            self._reused_idle.discard(victim)
+            self.photo_cache_bytes -= self.photo_cache.pop(victim)[2]
 
     def _show_current_frame(self) -> None:
         if self.state.paused and self.display_frame is not None:
@@ -3078,7 +3773,7 @@ class PetWindow:
             self.ambient_motion.walk_remaining=hypot(self.motion.x-self.fetch_game.origin.x,
                                                       self.motion.y-self.fetch_game.origin.y)/self.render_scale
             self.ambient_motion.cycle_distances=self.animator.loaded_gait.cycle_distances
-        elif pursuing_ball or walking:
+        elif (pursuing_ball or walking) and self.animator is not None:
             self.ambient_motion.cycle_distances=self.animator.gait.cycle_distances
         passive = (not held and not playing and self.nest_phase is None and pose is None
                    and self.companion.action == Action.NONE)
@@ -3323,8 +4018,9 @@ class PetWindow:
                     if self.companion.action == Action.SLEEP and self.state.rest_until is not None:
                         self.state = replace(self.state, rest_until=self.state.rest_until + delay)
                     display_age=0.0
-        frame = self.frames[clip][index]
-        self.source_frame = frame
+        self._source_key = clip, index
+        if self.animator is None:
+            frame = self.frames[clip][index]
         ear_tap = getattr(self, "ear_tap", None)
         ear_motion = None
         if (ear_tap is not None and display_action == "none" and clip == "idle"
@@ -3343,6 +4039,10 @@ class PetWindow:
             on_cushion = self.nest_phase == "resting" or bool(nest is not None and nest.covered_at is not None
                                                               and display_action == "sleep")
             self.animator.use_detail = self.render_scale > 1.001
+            # With pointer sampling the blink is layered over one base pose.
+            # The fallback cycles several poses and has different reuse patterns.
+            single_pose_idle = (sampled_hover and mode == "normal" and passive and self.state.mood == PetMood.IDLE
+                                and (clip, index) == ("idle", 0) and ambient is not None)
             image = self.animator.render(
                 (clip, index), now, display_action, display_age,
                 calm=self.state.quiet_mode or self.state.work_mode or self.preferences.behavior.reduced_motion, prop=prop, motion=motion_style,
@@ -3358,6 +4058,7 @@ class PetWindow:
                 nest=on_cushion,
                 reduced=reduced,
                 prop_position=prop_position,
+                single_pose_idle=single_pose_idle,
                 doze_period=self.frequency.habit if self.frequency.invitations else None,
             )
             token=image.info.get("lulu_frame") if self.animator.raw_dense else image.info.get("lulu_render")
@@ -3462,9 +4163,12 @@ class PetWindow:
                 self.meal_detail.request_after(token, size, (clip_name,) if cup_transition else MEAL_CLIPS)
             elif self.meal_detail is not None:
                 self.meal_detail.clear()
+            idle_photo = mode == "normal" and token is not None and token[0] == "idle-render"
             cached=self.photo_cache.get(cache_key) if cache_key is not None else None
             if cached is not None:
                 frame,mask,cost,self.gift_hit=cached
+                if idle_photo and frame is not self.display_frame:
+                    self._reused_idle.add(cache_key)
                 self.photo_cache.move_to_end(cache_key)
                 self.animator.alpha=mask
                 self.display_frame=frame
@@ -3500,12 +4204,8 @@ class PetWindow:
             if cache_key is not None:
                 frame=ImageTk.PhotoImage(image,master=self.root)
                 cost=image.width*image.height*5 + (len(gift_hit.pixels) if gift_hit is not None else 0)
-                if cost<=PHOTO_CACHE_BYTES:
-                    self.photo_cache[cache_key]=(frame,mask,cost,gift_hit)
-                    self.photo_cache_bytes+=cost
-                    while len(self.photo_cache)>PHOTO_CACHE_LIMIT or self.photo_cache_bytes>PHOTO_CACHE_BYTES:
-                        _,(_,_,removed,_)=self.photo_cache.popitem(last=False)
-                        self.photo_cache_bytes-=removed
+                self._cache_photo(cache_key, frame, mask, cost, gift_hit, idle=idle_photo,
+                                  single_pose_idle=idle_photo and single_pose_idle)
             elif (self.render_photo is not None and self.render_photo.width()==image.width
                     and self.render_photo.height()==image.height):
                 if (self.render_photo_back is None or self.render_photo_back.width()!=image.width
@@ -3601,7 +4301,7 @@ def run_app(asset_root: Path,smoke_ms: int | None = None,diagnostic_path: Path |
                 window.label.configure(background=TRANSPARENT_COLOR)
             else:
                 root.wm_attributes("-transparentcolor","")
-            root.title(f"{APP_TITLE} · QA")
+            root.title(QA_WINDOW_TITLE)
             root.geometry("+650+360")
             if qa_work_mode:
                 window.state = replace(window.state, work_mode=True)
@@ -3640,7 +4340,7 @@ def run_app(asset_root: Path,smoke_ms: int | None = None,diagnostic_path: Path |
                     inputs=data.setdefault("qa_inputs",[])
                     inputs.append({"event":str(event.type),"point":[event.x_root,event.y_root],
                                    "dragging":window.drag_active,"throwing":window.pet_toss is not None,
-                                   "grabbed":window.label.grab_current() is window.label,
+                                   **window.capture_diagnostics(),
                                    "size_percent":window.size_percent,"allow_throw":window.allow_throw,
                                    "position":[root.winfo_x(),root.winfo_y()]})
                     data["qa_inputs"]=inputs[-100:]
@@ -3653,12 +4353,9 @@ def run_app(asset_root: Path,smoke_ms: int | None = None,diagnostic_path: Path |
                     nonlocal previous_qa_state, qa_fetch_clicked
                     if window.closed:
                         return
-                    game = window.fetch_game
                     state = {"action": window.companion.action.value,
                              "work_mode": window.state.work_mode,
-                             "game_mode": game.mode if game else None,
-                             "game_phase": game.phase.value if game else None,
-                             "rounds": game.round_index if game else 0,
+                             **window.game_diagnostics(),
                              "speech_enabled": window.preferences.behavior.speech_enabled,
                              "speech": window.speech.text,
                              "bubble_visible": bool(window.speech_window and window.speech_window.visible),
@@ -3675,6 +4372,7 @@ def run_app(asset_root: Path,smoke_ms: int | None = None,diagnostic_path: Path |
                             y = round(139 * window.render_scale)
                             window.label.event_generate("<ButtonPress-1>", x=x, y=y)
                             window.label.event_generate("<ButtonRelease-1>", x=x, y=y)
+                    game = window.fetch_game
                     if (MACOS and start_fetch and not qa_fetch_clicked and game is not None
                             and game.mode == "fetch" and game.phase == FetchPhase.READY
                             and window.toy_window is not None and window.toy_window.label.winfo_viewable()):

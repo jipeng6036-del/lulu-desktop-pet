@@ -1,4 +1,5 @@
 from dataclasses import replace
+from math import cos, pi
 from pathlib import Path
 import tkinter as tk
 import unittest
@@ -6,6 +7,7 @@ from unittest.mock import patch
 
 from PIL import ImageTk
 
+from lulu_pet.ambient_motion import AmbientPose
 from lulu_pet.companion import Action, begin
 from lulu_pet.displays import DesktopRegion, Display, Rect
 from lulu_pet.motion_feel import MotionStyle
@@ -16,6 +18,24 @@ ASSETS = Path(__file__).resolve().parents[1] / "assets/lulu"
 
 
 class RenderCacheTests(unittest.TestCase):
+    def test_enlarging_a_warm_idle_pose_does_not_reuse_low_resolution_art(self):
+        animator = self.window.animator
+        animator.idle_cache.clear()
+        still = AmbientPose(0, 0, 0)
+        animator.use_detail = False
+        animator.render(("idle", 0), 100, "none", ambient=still)
+        small = animator.render(("idle", 0), 101, "none", ambient=still)
+        self.assertIn("lulu_render", small.info)
+        self.assertNotIn("daily_detail", small.info)
+        animator.use_detail = True
+        large = animator.render(("idle", 0), 101, "none", ambient=still)
+        self.assertIn("daily_detail", large.info)
+        self.assertIs(large, animator.render(("idle", 0), 101, "none", ambient=still))
+        animator.idle_cache.clear()
+        reference = animator.render(("idle", 0), 101, "none", ambient=still)
+        self.assertEqual(large.info["daily_detail"].tobytes(), reference.info["daily_detail"].tobytes())
+        self.assertEqual(large.tobytes(), reference.tobytes())
+
     def test_idle_cache_keeps_breathing_and_does_not_cache_a_transition(self):
         animator = self.window.animator
         animator.render(("idle", 0), 100, "none")
@@ -110,6 +130,79 @@ class RenderCacheTests(unittest.TestCase):
         self.assertLessEqual(len(self.window.photo_cache), 32)
         self.assertLessEqual(self.window.photo_cache_bytes, 24 * 1024 * 1024)
         self.assertEqual(self.window.photo_cache_bytes, sum(item[2] for item in self.window.photo_cache.values()))
+
+    def test_reused_idle_photos_can_still_be_evicted_and_never_outlive_the_cache(self):
+        w = self.window
+        with (patch("lulu_pet.pet_window.PHOTO_CACHE_LIMIT", 8),
+              patch("lulu_pet.pet_window.PHOTO_CACHE_BYTES", 80)):
+            w.photo_cache.clear()
+            w.photo_cache_bytes = 0
+            w._reused_idle.clear()
+            for key in range(8):
+                w._cache_photo(key, object(), None, 10, None, idle=True)
+            w._reused_idle.add(0)
+            w._cache_photo(8, object(), None, 10, None, idle=True)
+            self.assertIn(0, w.photo_cache)
+            self.assertNotIn(1, w.photo_cache)
+            self.assertEqual(len(w.photo_cache), 8)
+            w._reused_idle.update(w.photo_cache)
+            w._cache_photo(9, object(), None, 30, None, idle=True)
+            self.assertEqual(list(w.photo_cache), [4, 5, 6, 7, 8, 9])
+            self.assertEqual(w.photo_cache_bytes, 80)
+            self.assertLessEqual(w._reused_idle, w.photo_cache.keys())
+            w._cache_photo(10, object(), None, 80, None, idle=False)
+            self.assertEqual(list(w.photo_cache), [10])
+            self.assertFalse(w._reused_idle)
+            w._cache_photo(11, object(), None, 81, None, idle=True)
+            self.assertEqual(list(w.photo_cache), [10])
+        w._reused_idle.add(10)
+        w._apply_desktop_options(120, "main", True, False)
+        self.assertFalse(w._reused_idle)
+
+    def test_one_pose_breathing_keeps_turning_points_and_respects_small_photo_budgets(self):
+        w = self.window
+
+        def at(x, y):
+            token = ("idle-render", ("idle", 0), 1+x*.0004, 1+y*.0004, True)
+            return token, 1.5, 16, (0, 0), 0, None
+
+        turning, brief = at(10, 18), at(1, 3)
+        for slots, single_pose in ((12, True), (12, False), (4, True)):
+            with (self.subTest(slots=slots, single_pose=single_pose),
+                  patch("lulu_pet.pet_window.PHOTO_CACHE_BYTES", slots*10)):
+                w.photo_cache.clear()
+                w._reused_idle.clear()
+                w.photo_cache_bytes = 0
+                poses = [turning, brief, at(0, 0), at(-10, -18), at(1, 2), at(-1, -2),
+                         at(2, 4), at(-2, -4), at(3, 5), at(-3, -5), at(4, 7), at(-4, -7), at(5, 9)]
+                for key in poses[:slots+1]:
+                    w._cache_photo(key, object(), None, 10, None, idle=True, single_pose_idle=single_pose)
+                self.assertEqual(len(w.photo_cache), slots)
+                self.assertEqual(w.photo_cache_bytes, slots*10)
+                self.assertIn(poses[slots], w.photo_cache)
+                self.assertEqual(turning in w.photo_cache, single_pose and slots == 12)
+                self.assertEqual(brief in w.photo_cache, not single_pose or slots == 4)
+
+    def test_one_pose_reuse_keeps_cached_breaths_pixel_identical_across_detail_changes(self):
+        animator = self.window.animator
+        animator.idle_cache.clear()
+        for i in range(360):
+            animator.use_detail = 120 <= i < 240
+            pose = AmbientPose(-cos(i*2*pi/109.5), 0, 0)
+            frame = animator.render(("idle", 0), 100+i/30, "none", ambient=pose, single_pose_idle=True)
+            self.assertLessEqual(len(animator.idle_cache), 48)
+            if i % 30 == 25:
+                token = frame.info["lulu_render"]
+                self.assertEqual(token[-1], animator.use_detail)
+                self.assertEqual("daily_detail" in frame.info, animator.use_detail)
+                self.assertEqual(animator.alpha.tobytes(), frame.getchannel("A").tobytes())
+                cached = animator.render(("idle", 0), 100+i/30, "none", ambient=pose, single_pose_idle=True)
+                self.assertIs(cached, frame)
+                del animator.idle_cache[token]
+                fresh = animator.render(("idle", 0), 100+i/30, "none", ambient=pose)
+                self.assertEqual(cached.tobytes(), fresh.tobytes())
+                if animator.use_detail:
+                    self.assertEqual(cached.info["daily_detail"].tobytes(), fresh.info["daily_detail"].tobytes())
 
     def test_leaning_dense_frames_still_use_the_motion_renderer(self):
         animator = self.window.animator

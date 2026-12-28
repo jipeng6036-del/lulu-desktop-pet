@@ -25,13 +25,16 @@ class Hoop:
                 min(area.bottom - area.height // 6, actor.y + round(64 * scale)))
         return cls(x, y, width)
 
+    def clears_rim(self, x: float, radius: float) -> bool:
+        # The whole orange must clear the inner rim. Touching either side is a miss.
+        return abs(x - self.x) + radius < self.width / 2
+
     def scores(self, before, after, radius: float) -> bool:
         if not before[1] < self.y <= after[1]:
             return False
         fraction = (self.y - before[1]) / (after[1] - before[1])
         entry_x = before[0] + (after[0] - before[0]) * fraction
-        # The whole ball needs to clear the inner rim. Touching either rim is a miss.
-        return abs(entry_x - self.x) + radius < self.width / 2
+        return self.clears_rim(entry_x, radius)
 
 
 class BasketGame:
@@ -41,6 +44,7 @@ class BasketGame:
         self.hoop = hoop
         self.shots = 0
         self.score = 0
+        self.results: tuple[bool, ...] = ()
         self.in_flight = False
         self.hit = False
         self.result_until: float | None = None
@@ -62,6 +66,8 @@ class BasketGame:
             self.score += 1
 
     def recovered(self) -> None:
+        if self.in_flight:
+            self.results += (self.hit,)
         self.in_flight = False
 
 
@@ -75,6 +81,8 @@ class RhythmPhase(str, Enum):
 
 
 class RhythmGame:
+    palm_x, palm_y = .26, .46
+    palm_rx, palm_ry = .095, .12
     patterns = ((0.0, 0.65), (0.0, 0.65, 1.60), (0.0, 0.65, 1.60, 2.25))
     demo_lead = 0.55
     demo_hold = 0.30
@@ -121,10 +129,26 @@ class RhythmGame:
         elif self.phase in {RhythmPhase.MISSED, RhythmPhase.DONE} and age >= self.panel_timeout:
             self.phase = RhythmPhase.CLOSED
 
+    @classmethod
+    def palm_bounds(cls, actor: Rect) -> Rect:
+        x = actor.x + round(actor.width * cls.palm_x)
+        y = actor.y + round(actor.height * cls.palm_y)
+        rx, ry = round(actor.width * cls.palm_rx), round(actor.height * cls.palm_ry)
+        return Rect(x-rx, y-ry, rx*2, ry*2)
+
     def press(self, now: float, x: float, y: float) -> bool:
+        palm_distance = ((x - self.palm_x) / self.palm_rx) ** 2 + ((y - self.palm_y) / self.palm_ry) ** 2
+        if palm_distance > 1:
+            self.advance(now)
+            return False
+        return self.beat(now)
+
+    def beat(self, now: float) -> bool:
+        """Score one deliberate beat using the same timing for either input."""
+        # An event can reveal the input prompt, but cannot also answer it.
+        prompted = self.phase == RhythmPhase.INPUT
         self.advance(now)
-        palm_distance = ((x - 0.26) / 0.095) ** 2 + ((y - 0.46) / 0.12) ** 2
-        if self.phase != RhythmPhase.INPUT or palm_distance > 1:
+        if not prompted or self.phase != RhythmPhase.INPUT:
             return False
         if self.last_hit is not None and now - self.last_hit < self.contact_time:
             return False
@@ -142,6 +166,8 @@ class RhythmGame:
         return True
 
     def retry(self, now: float) -> bool:
+        if self.phase == RhythmPhase.MISSED:
+            self.advance(now)
         if self.phase != RhythmPhase.MISSED or not self.retry_available:
             return False
         self.retry_available = False

@@ -48,11 +48,13 @@ class PetWindowTkTests(unittest.TestCase):
         self.window.modes_menu.invoke(2)
         frame = self.window.frame_index
         self.assertTrue(self.window.state.paused)
-        self.root.after_cancel(self.window.frame_job)
+        self.assertIsNone(self.window.frame_job)
         self.window._advance_frame()
         self.assertEqual(frame, self.window.frame_index)
+        self.assertIsNone(self.window.frame_job)
         self.window.modes_menu.invoke(2)
         self.assertFalse(self.window.state.paused)
+        self.assertIn(self.window.frame_job, self.root.tk.call("after", "info"))
 
     def test_bindings_and_double_release_do_not_override_feedback(self):
         self.assertEqual(self.root.bind("<ButtonPress-1>"), "")
@@ -253,6 +255,52 @@ class PetWindowTkTests(unittest.TestCase):
         self.assertEqual(self.window.state.mood, PetMood.ANGRY)
         self.assertEqual(self.window.frame_index, 2)
         self.assertIs(self.window.display_frame, before)
+
+    def test_pause_suspends_both_animation_timers_and_keeps_tray_polling(self):
+        w = self.window
+        for resume in ("menu", "touch", "tray"):
+            with self.subTest(resume=resume):
+                timers = self.root.tk.call("after", "info")
+                previous = {w.frame_job, w.motion_job}
+                self.assertTrue(previous.issubset(timers))
+                w.interaction_timer.set_active(True)
+                if resume == "tray":
+                    w._toggle_hidden()
+                else:
+                    w.paused_var.set(True)
+                    w._toggle_paused()
+                self.assertTrue(w.state.paused)
+                self.assertFalse(w.interaction_timer.active)
+                jobs = self.root.tk.call("after", "info")
+                self.assertTrue(previous.isdisjoint(jobs))
+                self.assertIn(w.state_job, jobs)
+                now = w._now() + 300
+                with patch("time.monotonic", return_value=now):
+                    if resume == "menu":
+                        w.paused_var.set(False)
+                        w._toggle_paused()
+                    elif resume == "touch":
+                        w._show_interaction(now)
+                    else:
+                        w._restore_interaction()
+                self.assertFalse(w.state.paused)
+                self.assertEqual(w.last_motion_at, now)
+                resumed = self.root.tk.call("after", "info")
+                self.assertTrue({w.frame_job, w.motion_job, w.state_job}.issubset(resumed))
+                self.assertEqual(len(resumed), len(timers))
+
+    def test_pause_cancels_an_idle_frame_waiting_for_paint_and_closes_cleanly(self):
+        w = self.window
+        self.root.after_cancel(w.frame_job)
+        w._queue_frame()
+        queued = w.frame_job
+        w.paused_var.set(True)
+        w._toggle_paused()
+        self.assertNotIn(queued, self.root.tk.call("after", "info"))
+        self.root.update_idletasks()
+        self.assertTrue(w.state.paused)
+        w.close()
+        self.assertTrue(w.closed)
 
     def test_hovering_near_crown_lowers_head_after_a_short_wait(self):
         x, y = self.window.label.winfo_rootx(), self.window.label.winfo_rooty()

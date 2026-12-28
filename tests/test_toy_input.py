@@ -11,6 +11,7 @@ class ToyInputTests(unittest.TestCase):
     def setUp(self):
         self.window = Mock()
         self.label = Mock()
+        self.label.winfo_id.return_value = 42
         self.label.tk.getboolean.return_value = False
         self.label.grab_current.return_value = None
         self.image = Mock()
@@ -62,12 +63,34 @@ class ToyInputTests(unittest.TestCase):
         self.cancel.assert_not_called()
 
     def test_lost_native_capture_cancels_without_releasing(self):
-        self.press(capture=123)
+        self.press(capture=self.label.winfo_id())
         self.poll(NativeMouseState(Point(537, 630), True, 1, None))
         self.cancel.assert_called_once()
         self.release.assert_not_called()
         self.label.grab_release.assert_not_called()
         self.assertFalse(self.toy.dragging)
+
+    def test_foreign_capture_is_never_adopted_at_press_or_on_a_later_poll(self):
+        foreign = NativeMouseState(Point(811, 400), True, 1, 99)
+        self.native.return_value = foreign
+        self.toy._press(SimpleNamespace(x=24, y=24, x_root=500, y_root=600))
+        self.assertFalse(self.toy.dragging)
+        self.assertIsNone(self.toy._native_capture)
+        self.cancel.assert_called_once()
+        self.press()
+        self.poll(foreign)
+        self.assertFalse(self.toy.dragging)
+        self.assertEqual(self.cancel.call_count, 2)
+        self.move.assert_not_called()
+        self.release.assert_not_called()
+
+    def test_a_poll_that_ends_its_own_gesture_leaves_no_timer(self):
+        self.press()
+        self.move.side_effect = lambda _point: self.toy.hide()
+        self.poll(NativeMouseState(Point(550, 625), True, 1, None))
+        self.assertFalse(self.toy.dragging)
+        self.assertIsNone(self.toy._drag_job)
+        self.assertEqual(self.window.after.call_count, 1)
 
     def test_missing_foreground_at_press_and_during_handoff_preserves_drag(self):
         self.press(foreground=0)
@@ -99,6 +122,69 @@ class ToyInputTests(unittest.TestCase):
         self.assertTrue(self.toy.dragging)
         self.toy._release(SimpleNamespace(x_root=910, y_root=560, time=1))
         self.release.assert_called_once_with(Point(910, 560))
+
+    def test_delayed_motion_before_regrab_cannot_contaminate_the_new_throw(self):
+        self.press(at=8)
+        self.toy._drag(SimpleNamespace(x_root=1300, y_root=50, time=0xFFFFFFF0))
+        self.move.assert_not_called()
+        self.toy._drag(SimpleNamespace(x_root=504, y_root=605, time=12))
+        self.move.assert_called_once_with(Point(504, 605))
+
+    def test_capture_stolen_before_a_queued_release_cannot_spend_a_shot(self):
+        self.press(capture=42, at=40)
+        self.native.return_value = NativeMouseState(Point(905, 475), True, 1, 43)
+        self.toy._release(SimpleNamespace(x_root=1200, y_root=200, time=80))
+        self.release.assert_not_called()
+        self.cancel.assert_called_once_with()
+        self.assertFalse(self.toy.dragging)
+
+    def test_capture_released_on_button_up_keeps_the_actual_release_point(self):
+        self.press(capture=42, at=40)
+        self.native.return_value = NativeMouseState(Point(905, 475), False, 1, None)
+        self.toy._release(SimpleNamespace(x_root=900, y_root=470, time=80))
+        self.release.assert_called_once_with(Point(900, 470))
+        self.cancel.assert_not_called()
+
+    def test_confirmed_up_survives_one_failed_cursor_read_on_tk_release(self):
+        self.press(capture=42, at=40)
+        self.poll(NativeMouseState(Point(730, 420), False, 1, None))
+        self.native.return_value = None
+        self.toy._release(SimpleNamespace(x_root=745, y_root=423, time=75))
+        self.release.assert_called_once_with(Point(745, 423))
+        self.cancel.assert_not_called()
+
+    def test_failed_poll_after_confirmed_up_preserves_a_queued_tk_release(self):
+        self.press(capture=42, at=40)
+        self.poll(NativeMouseState(Point(730, 420), False, 1, None))
+        self.poll(None)
+        self.toy._release(SimpleNamespace(x_root=745, y_root=423, time=75))
+        self.release.assert_called_once_with(Point(745, 423))
+        self.cancel.assert_not_called()
+        self.assertIsNone(self.toy._drag_job)
+
+    def test_a_prior_button_up_cannot_authorize_a_throw_after_a_desktop_switch(self):
+        self.press(capture=42, at=40)
+        self.poll(NativeMouseState(Point(730, 420), False, 1, None))
+        self.desktop.return_value = False
+        self.native.return_value = None
+        self.toy._release(SimpleNamespace(x_root=745, y_root=423, time=75))
+        self.release.assert_not_called()
+        self.cancel.assert_called_once_with()
+
+    def test_missing_initial_sample_does_not_abandon_release_detection(self):
+        self.native.return_value = None
+        self.toy._press(SimpleNamespace(x=24, y=24, x_root=500, y_root=600, time=200))
+        self.assertTrue(self.toy.dragging)
+        self.assertIsNotNone(self.toy._drag_job)
+        self.poll(None)
+        self.assertTrue(self.toy.dragging)
+        self.poll(NativeMouseState(Point(550, 620), True, 1, self.label.winfo_id()))
+        self.move.assert_called_once_with(Point(550, 620))
+        self.poll(NativeMouseState(Point(560, 630), False, 1, None))
+        self.poll(NativeMouseState(Point(600, 660), False, 1, None))
+        self.release.assert_called_once_with(Point(560, 630))
+        self.assertIsNone(self.toy._drag_job)
+        self.assertFalse(self.toy.dragging)
 
     def test_secure_desktop_is_not_a_button_release(self):
         self.press()

@@ -3,9 +3,13 @@
 import ctypes
 from ctypes import wintypes
 from functools import lru_cache
+import logging
 import tkinter as tk
 
-from PIL import Image, ImageColor, ImageDraw, ImageTk
+try:
+    from PIL import Image, ImageColor, ImageDraw, ImageTk
+except ImportError:
+    Image = ImageColor = ImageDraw = ImageTk = None
 
 from lulu_pet.window_styles import _native
 
@@ -14,6 +18,7 @@ PAPER = "#fafaf8"
 SHELL = "#eef1f3"
 INK = "#202934"
 SUBTLE = "#525f6b"
+LOGGER = logging.getLogger(__name__)
 
 
 def mix(first, second, amount):
@@ -50,13 +55,21 @@ def round_window(window, width, height, radius):
     set_region = user.SetWindowRgn
     set_region.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.BOOL]
     set_region.restype = ctypes.c_int
-    make, delete = _region_api()
-    region = make(0, 0, width+1, height+1, radius*2, radius*2)
-    if not region:
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not set_region(hwnd, region, True):
-        delete(region)
-        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        make, delete = _region_api()
+        region = make(0, 0, width+1, height+1, radius*2, radius*2)
+        if not region:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not set_region(hwnd, region, True):
+            error = ctypes.WinError(ctypes.get_last_error())
+            delete(region)
+            raise error
+    except OSError as error:
+        # An old, smaller hit region would hide buttons after a resize.
+        # A rectangular window is fully usable if Windows accepts the reset.
+        if not set_region(hwnd, None, True):
+            raise
+        LOGGER.warning("Using square corners for this reminder: %s", error)
 
 
 class RoundedSurface(tk.Canvas):
@@ -64,6 +77,9 @@ class RoundedSurface(tk.Canvas):
         super().__init__(parent, background=outside, borderwidth=0, highlightthickness=0)
         self.radius = radius
         self.outside, self.fill = outside, fill
+        if Image is None:
+            self.configure(background=fill)
+            return
         self.backdrop = self.create_image(0, 0, anchor="nw")
         self.bind("<Configure>", self._paint)
 
@@ -115,10 +131,29 @@ def illustration(size, kind, frame, tint, accent):
     return pixels.resize((size, size), Image.Resampling.LANCZOS)
 
 
+class RowClicks:
+    """Keep the last click and a held Space across replacement of row widgets."""
+
+    def __init__(self):
+        self.last = None
+        self.space_owner = None
+
+    def repeated(self, kind, event):
+        if self.last is None:
+            return False
+        row, timestamp, x, y = self.last
+        return (row != kind and (event.time-timestamp) % (1 << 32) < 500
+                and abs(event.x_root-x) <= 5 and abs(event.y_root-y) <= 5)
+
+    def remember(self, kind, event):
+        self.last = kind, event.time, event.x_root, event.y_root
+
+
 class PillButton(tk.Button):
     """A Tk button with native traversal and a painted fill and focus ring."""
 
-    def __init__(self, parent, text, font, role, accent, tint, px, keyboard, command):
+    def __init__(self, parent, text, font, role, accent, tint, px, keyboard, command, *, kind, response, clicks):
+        self.kind, self.response, self.clicks = kind, response, clicks
         self.keyboard, self.role = keyboard, role
         self.accent, self.tint = accent, tint
         self.base = getattr(parent, "fill", PAPER)
@@ -147,6 +182,18 @@ class PillButton(tk.Button):
         active = self.hover or self.key_down
         pressed = (self.hover and self.pressed) or self.key_down
         state = active, pressed, self.focused
+        if state not in self.photos and Image is None:
+            # Preserve pixel-sized hit areas and keyboard feedback in the
+            # basic Tk runtime, even when the decorated artwork is absent.
+            fill = self.accent if self.role == "primary" else self.tint if active else self.base
+            if pressed:
+                fill = "#24313b" if self.role == "primary" else "#d5e3e0"
+            photo = tk.PhotoImage(master=self, width=self.width, height=self.height)
+            if self.focused:
+                photo.put(INK, to=(0, 0, self.width, self.height))
+            inset = self.ring if self.focused else 0
+            photo.put(fill, to=(inset, inset, self.width-inset, self.height-inset))
+            self.photos[state] = photo
         if state not in self.photos:
             width, height = self.width*3, self.height*3
             pixels = Image.new("RGB", (width, height), self.base)
@@ -195,7 +242,7 @@ class PillButton(tk.Button):
             self._paint()
 
     def _press(self, event):
-        if self._inside(event):
+        if self._inside(event) and not self.clicks.repeated(self.kind, event):
             if self.keyboard:
                 self.focus_set()
             self.hover = self.pressed = True
@@ -208,6 +255,7 @@ class PillButton(tk.Button):
         self.hover = self._inside(event)
         self._paint()
         if invoke:
+            self.clicks.remember(self.kind, event)
             self.invoke()
         return "break"
 
@@ -218,18 +266,25 @@ class PillButton(tk.Button):
         self._paint()
 
     def _space_press(self, _event):
-        if self.keyboard:
+        if self.keyboard and self.clicks.space_owner is None:
+            self.clicks.space_owner = self.kind, self.response
             self.key_down = True
             self._paint()
         return "break"
 
     def _space_release(self, _event):
-        invoke = self.key_down
+        invoke = self.key_down and self.clicks.space_owner == (self.kind, self.response)
+        self.clicks.space_owner = None
         self.key_down = False
         self._paint()
         if invoke:
             self.invoke()
         return "break"
+
+    def restore_space_press(self):
+        if self.clicks.space_owner == (self.kind, self.response):
+            self.key_down = True
+            self._paint()
 
     def cancel(self):
         self.hover = self.pressed = self.key_down = False
