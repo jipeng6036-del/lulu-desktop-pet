@@ -136,9 +136,12 @@ class RhythmGame:
         rx, ry = round(actor.width * cls.palm_rx), round(actor.height * cls.palm_ry)
         return Rect(x-rx, y-ry, rx*2, ry*2)
 
+    @classmethod
+    def on_palm(cls, x: float, y: float) -> bool:
+        return ((x - cls.palm_x) / cls.palm_rx) ** 2 + ((y - cls.palm_y) / cls.palm_ry) ** 2 <= 1
+
     def press(self, now: float, x: float, y: float) -> bool:
-        palm_distance = ((x - self.palm_x) / self.palm_rx) ** 2 + ((y - self.palm_y) / self.palm_ry) ** 2
-        if palm_distance > 1:
+        if not self.on_palm(x, y):
             self.advance(now)
             return False
         return self.beat(now)

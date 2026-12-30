@@ -34,6 +34,7 @@ class AmbientPose:
     walking: bool = False
     scan: float = 0.0
     travel_stride: float | None = None
+    pouch_sway: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class AmbientMotion:
     def __init__(self, now: float, cycle_distances=(50.0,50.0)) -> None:
         self.last_at = now
         self.look_at: float | None = None
+        self.gaze_motion_until = 0.
         self.look_x = self.look_y = 0.0
         self.eye_x = self.eye_y = 0.0
         self.head_x = self.head_y = 0.0
@@ -95,6 +97,13 @@ class AmbientMotion:
         eye_y = max(-3.0, min(3.0, (y - 60) * 0.065)) * eye_gain if near else 0.0
         eye_dt = max(dt, 1 / 30) if entering else dt
         eye_weight = 1 - exp(-eye_dt / (0.026 if near else 0.13))
+        # Ask for a steadier presentation clock only while the eyes or head
+        # are visibly moving. A pointer parked beside Lulu can stay all day.
+        if not near:
+            self.gaze_motion_until = 0.
+        elif (abs(eye_x-self.eye_x)+abs(eye_y-self.eye_y) > .055
+              or abs(6.6*tx-self.head_x)+abs(5.*ty-self.head_y) > .12):
+            self.gaze_motion_until = now+.18
         self.eye_x += (eye_x - self.eye_x) * eye_weight
         self.eye_y += (eye_y - self.eye_y) * eye_weight
         head_weight = 1 - exp(-dt / (0.20 if near else 0.24))
@@ -114,6 +123,15 @@ class AmbientMotion:
     @property
     def tracking(self) -> bool:
         return self.hovering or self.eyes is not None or abs(self.head_x) + abs(self.head_y) >= 0.045
+
+    def retain_gaze(self, weight: float) -> None:
+        """Resume tracking from the fraction of the look still visible."""
+        self.look_x *= weight
+        self.look_y *= weight
+        self.eye_x *= weight
+        self.eye_y *= weight
+        self.head_x *= weight
+        self.head_y *= weight
 
     def alone(self, now: float) -> bool:
         return self.far_since is not None and now - self.far_since >= 2.0

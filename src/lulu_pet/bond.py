@@ -30,6 +30,12 @@ class Bond:
                     (self.dances, "dance"), (self.work_sessions, "work")),
                    key=lambda item: item[0])[1]
 
+    def summary(self, *, protected=False) -> str:
+        if protected:
+            return "陪伴记录暂不可用"
+        label = "噜噜：" + ("慢慢熟悉中", "有点熟悉了", "熟悉的伙伴", "老朋友了")[self.level]
+        return label + (f" · 累计 {self.interactions} 次" if self.interactions else "")
+
 
 def award(state: Bond, kind: str) -> Bond:
     field = {"pet": "pets", "highfive": "highfives", "fetch": "games", "visit": "visits",

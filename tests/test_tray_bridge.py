@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from lulu_pet.tray_bridge import TrayBridge
+from lulu_pet.tray_bridge import TrayBridge, TrayReminderReply
 
 
 class FakeIcon:
@@ -32,10 +32,12 @@ class TrayBridgeTests(unittest.TestCase):
         tray = self.make_tray()
         tray.icon.setup(tray.icon)
         self.assertTrue(tray.icon.visible)
+        tray.set_reminder_offer(17)
         for _,callback in tray.icon.items:callback(None,None)
         self.assertTrue(tray.ready)
         self.assertEqual(tray.drain(),["toggle","restore","observe","settings","reminders",
-                                       "reminder_later","reminder_skip","reminders_mute","reminders_resume",
+                                       TrayReminderReply("later", 17), TrayReminderReply("skip", 17),
+                                       "reminders_mute","reminders_resume",
                                        "cancel_fetch"])
         self.assertEqual(tray.drain(),["home","quit"])
         self.assertEqual(tray.drain(),[])

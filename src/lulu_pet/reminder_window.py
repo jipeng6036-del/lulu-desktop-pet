@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
 
+from lulu_pet.displays import Rect, beside_pet
 from lulu_pet.movement import Point
 from lulu_pet.reminder_surface import (
     INK, PAPER, SHELL, ImageTk, PillButton, RoundedSurface, RowClicks, illustration, round_window,
@@ -36,28 +37,34 @@ LAYOUTS = {
     "large": PromptLayout(1040, 1040, 27, 15, 12, 27, 138, .54),
 }
 SNOOZE_ACTIONS = (("5 分钟", "later5"), ("10 分钟", "later"), ("15 分钟", "later15"))
+# Optional phrase boundaries for narrow cards. Wide cards use one line.
 KIND_CONTENT = {
     "water": ("喝水时间", "#bdeee3", "#166259", "喝过了", "rest-cup-hold",
-              ("噜噜陪你喝一小口水吧", "水杯准备好啦，喝一点吧", "喝口水再继续呀")),
+              ("噜噜陪你\n喝一小口水吧", "水杯准备好啦，\n喝一点吧", "喝口水\n再继续呀")),
     "toilet": ("起身一下", "#ffddb3", "#8b4c27", "去一下", "rest-stretch",
-               ("要不要去趟洗手间？", "去洗手间歇一小会儿？", "起来走两步，回来再继续")),
+               ("要不要去趟\n洗手间？", "去洗手间\n歇一小会儿？", "起来走两步，\n回来再继续")),
     "rest": ("工作休息", "#e3d8fb", "#634797", "一起休息", "nest-doze",
-             ("先歇一下，噜噜在这里等你", "一起伸个懒腰吧", "休息一下再继续呀")),
+             ("先歇一下，\n噜噜在这里等你", "一起伸个\n懒腰吧", "休息一下\n再继续呀")),
     "look_far": ("远眺一下", "#c7e5ff", "#265d91", "看过了", "look-far",
-                 ("抬起眼睛，看看远处吧", "让眼睛去远处歇一会儿", "看看远处，再回来继续呀")),
+                 ("抬起眼睛，\n看看远处吧", "让眼睛去远处\n歇一会儿", "看看远处，\n再回来继续呀")),
     "move": ("起来活动", "#fbd8d3", "#8b4350", "现在活动", "rest-stretch",
-             ("起来伸伸腰吧", "一起活动一下肩膀吧", "起来走两步再继续呀")),
+             ("起来\n伸伸腰吧", "一起活动一下\n肩膀吧", "起来走两步\n再继续呀")),
     "meal": ("吃饭时间", "#ffe8af", "#79561c", "知道啦", None,
-             ("到你设定的吃饭时间啦",)),
+             ("到你设定的\n吃饭时间啦",)),
     "work_end": ("收工时间", "#d3e1ff", "#485589", "知道啦", None,
-                 ("到你设定的收工时间啦",)),
+                 ("到你设定的\n收工时间啦",)),
 }
-PRIVATE_TOILET_TEXT = ("起身休息一下？", "起来走两步，回来再继续", "噜噜陪你活动一下")
+PRIVATE_TOILET_TEXT = ("起身\n休息一下？", "起来走两步，\n回来再继续", "噜噜陪你\n活动一下")
 
 
-def reminder_label(kind, private=False, variant=0):
+def reminder_label(kind, private=False, variant=0, *, font=None, width=None):
     choices = PRIVATE_TOILET_TEXT if kind == "toilet" and private else KIND_CONTENT[kind][5]
-    return choices[variant % len(choices)]
+    phrases = choices[variant % len(choices)]
+    text = phrases.replace("\n", "")
+    if font is not None and width is not None and font.measure(text) > width:
+        if all(font.measure(line) <= width for line in phrases.splitlines()):
+            return phrases
+    return text
 
 
 class ReminderWindow:
@@ -111,9 +118,11 @@ class ReminderWindow:
         self.snooze_buttons, self.snooze_rows = {}, {}
         self.open_snooze = self.leave_job = None
         self.key = None
+        self._pair_height = None
         self._return_held = False
         self.visible = self.closed = False
         self.geometry = None
+        self.follow_anchor = None
         self.region = self.measurement = None
         self.region_job = None
         self.region_retry_ms = 250
@@ -126,7 +135,7 @@ class ReminderWindow:
         self.window.bind("<ButtonPress-1>", lambda event: self._mouse_press(event.widget))
         bind_form_repeats(self.window)
         if self.standard:
-            bind_escape(self.root, self.window, self._escape)
+            bind_escape(self.root, self.window, self.escape)
             self.window.bind("<Return>", self._accept_primary)
             self.window.bind("<KP_Enter>", self._accept_primary)
             self.window.bind("<KeyRelease-Return>", self._release_return)
@@ -161,7 +170,8 @@ class ReminderWindow:
                 self._return_held = False
                 self._release_space(event)
 
-    def _escape(self, _event):
+    def escape(self, _event=None):
+        """Collapse the time choices before skipping the outstanding rows."""
         if self.open_snooze:
             self._close_snooze(restore_focus=True)
         else:
@@ -251,10 +261,11 @@ class ReminderWindow:
         self._expand_snooze(kind)
         self._measure()
         self.window.update_idletasks()
-        if self.key[0][0] == kind:
+        if self.key[0][0] == kind and self.canvas.yview()[0] > 0:
             self.canvas.yview_moveto(0)
-        else:
-            self._reveal(self.snooze_rows[kind][0])
+            self.window.update_idletasks()
+        # Even the first card can exceed a short work area once expanded.
+        self._reveal(self.snooze_rows[kind][0])
 
     def _expand_snooze(self, kind):
         self.open_snooze = kind
@@ -277,6 +288,10 @@ class ReminderWindow:
         self.snooze_buttons[kind].configure(text="稍后 ▾")
         if relayout:
             self._measure()
+            if self.key[0][0] == kind:
+                self.canvas.yview_moveto(0)
+            self.window.update_idletasks()
+            self._reveal(self.snooze_buttons[kind])
 
     def _mouse_press(self, widget):
         if self.open_snooze and widget is not self.snooze_buttons[self.open_snooze]:
@@ -375,7 +390,9 @@ class ReminderWindow:
 
         actions = tk.Frame(body, background=PAPER)
         main = tk.Frame(actions, background=PAPER)
-        main.pack(anchor="w")
+        # An expanded list of times can be wider than the original buttons.
+        # Anchor both to the same edge so it never slides "skip" under a click.
+        main.pack(anchor="e" if inline else "w")
         main_buttons = [self._action(main, kind, token, done, "done", accent, tint, px)]
         if snooze:
             main_buttons.append(self._action(main, kind, token, "稍后 ▾", "expand", accent, tint, px))
@@ -384,29 +401,62 @@ class ReminderWindow:
             button.pack(side="left", padx=(gap if index else 0, 0))
         actions_width = sum(button.width for button in main_buttons)+gap*(len(main_buttons)-1)
         if snooze:
-            options = RoundedSurface(actions, px(14), outside=PAPER, fill="#f1f3f5")
+            # The rectangular button backdrops must stay inside the rounded
+            # fill, including at the two ends of a dense high-DPI strip.
+            inset = px(5) if dense else gap
+            options = RoundedSurface(actions, px(9 if dense else 14), outside=PAPER, fill="#f1f3f5")
             choices = [self._action(options, kind, token, text, response, accent, tint, px)
                        for text, response in snooze]
             for index, button in enumerate(choices):
-                button.pack(side="left", padx=(gap, gap if index == len(choices)-1 else 0), pady=gap)
-            actions_width = max(actions_width, sum(button.width for button in choices)+(len(choices)+1)*gap)
+                button.pack(side="left", padx=(gap if index else inset, inset if index == len(choices)-1 else 0),
+                            pady=inset)
+            options_width = sum(button.width for button in choices)+(len(choices)-1)*gap+2*inset
+            actions_width = max(actions_width, options_width)
             self.snooze_rows[kind] = options, gap
 
         art_width = art_size+art_gap if image is not None else 0
         available = card_width-2*padding-art_width
         wraplength = max(px(35), available-(actions_width+2*gap if inline else 0))
-        label = tk.Label(copy, text=reminder_label(kind, private, token-1), wraplength=wraplength,
+        message = reminder_label(kind, private, token-1, font=self.text_font, width=wraplength)
+        label = tk.Label(copy, text=message, wraplength=wraplength,
                          font=self.text_font, background=PAPER, foreground=INK,
                          anchor="w", justify="left", padx=0, pady=0, borderwidth=0)
         label.pack(anchor="w")
         self.labels[kind] = label
         if inline:
             actions.grid(row=0, column=2, sticky="e", padx=(2*gap, 0))
+            self._inline_actions.append((actions, 2*gap))
+            return body, copy, main
         elif available >= actions_width and image is not None:
             art.grid_configure(rowspan=2)
             actions.grid(row=1, column=1, sticky="w", pady=(gap, 0))
         else:
             actions.grid(row=1, column=0, columnspan=2, sticky="w", pady=(gap, 0))
+
+    def _fit_pair(self, rows, height, scale):
+        """Shrink only art and vertical padding when both complete rows can fit."""
+        if len(self.illustration_widgets) != 2 or not all(rows):
+            return
+        self.window.update_idletasks()
+        natural = self.frame.winfo_reqheight()
+        if natural <= height:
+            return
+        gutters = natural - sum(card.winfo_reqheight() for card in self.cards.values())
+        room = (height-gutters)//2
+        content = max(widget.winfo_reqheight() for _, copy, main in rows for widget in (copy, main))
+        minimum = round(7*scale)
+        if room < content+2*minimum:
+            return
+        # Keep both pictures at least as tall as the text. A small deficit
+        # can be made up entirely from the original vertical margins.
+        art = next(iter(self.illustrations.values())).height()
+        padding = min((room-content)//2, max(minimum, round(room*.11), (room-art)//2))
+        size = min(art, room-2*padding)
+        for (kind, widget), (body, _, _) in zip(self.illustration_widgets.items(), rows):
+            body.pack_configure(pady=padding)
+            if size < art:
+                tint, accent = KIND_CONTENT[kind][1:3]
+                widget.configure(image=self._illustration(kind, size, tint, accent))
 
     def show(self, kinds, token, area, private=False, *, no_snooze=(), snooze_choices=None):
         if self.closed:
@@ -418,8 +468,6 @@ class ReminderWindow:
             own_overlay_window(self.window, self.root)
             if not self.standard:
                 set_noactivate(self.window)
-            else:
-                self._read_frame_padding()
 
         allowed = snooze_choices or {}
         actions = tuple(() if kind in no_snooze else tuple(
@@ -431,6 +479,8 @@ class ReminderWindow:
             self.window.deiconify()
             self.visible = True
             if self.standard:
+                # A withdrawn Tk window can report its initial screen offset
+                # as hundreds of pixels of chrome. Measure only once mapped.
                 self.window.update_idletasks()
                 if self._read_frame_padding():
                     self._layout(kinds, token, area, private, actions)
@@ -456,27 +506,37 @@ class ReminderWindow:
         kind = current.kind if current.kind in kinds else kinds[min(index, len(kinds)-1)]
         return kind, current.response, current.key_down
 
-    def _layout(self, kinds, token, area, private, actions):
+    def _layout(self, kinds, token, area, private, actions, *, side_width=None):
         layout = LAYOUTS[self.display_size]
         scale = max(1.0, float(self.window.tk.call("tk", "scaling"))/(96/72))
         border, caption = self.frame_padding
         available_width = max(1, area.width-2*border)
         side_margin = min(24, max(0, (available_width-round(230*scale))//2))
         width = available_width if self.banner else min(available_width-2*side_margin, round(layout.width*scale))
+        if side_width is not None:
+            width = min(width, side_width)
+        elif (self.display_position == "pet" and self.measurement and self.measurement[0] == area
+              and self.measurement[3:] == self.frame_padding and self.key[1] == token and self.key[-1] == scale):
+            # Keep the current offer stable while Lulu moves. A new offer or
+            # a different work area starts at the requested size again.
+            width = min(width, self.measurement[1])
         scroll_width = self.scrollbar.winfo_reqwidth()
         client_width = max(1, width-2*self.rim)
         row_width = max(1, client_width-(scroll_width if len(kinds) > 1 else 0))
         key = tuple(kinds), token, private, actions, row_width, scale
-        changed = key != self.key
+        pair_height = (round(area.height*layout.height_fraction)-caption-border-2*self.rim
+                       if len(kinds) == 2 else None)
+        changed = key != self.key or pair_height != self._pair_height
         if changed:
             if self.key is None or self.key[1] != token or not self.visible:
+                self.follow_anchor = None
                 self._clicks = RowClicks()
                 focus = None
             else:
                 focus = self._next_focus(kinds)
             # A delay may stop fitting before midnight during this prompt.
             # Keep the other choices open without extending the offer.
-            expanded = self.open_snooze if self.key and self.key[:3] == key[:3] and self.key[3] != actions else None
+            expanded = self.open_snooze if self.key and self.key[:3] == key[:3] else None
             self.shell.radius = round(23*scale)
             self._close_snooze(relayout=False)
             for widget in self.frame.winfo_children():
@@ -484,6 +544,7 @@ class ReminderWindow:
             self.buttons, self.labels, self.titles, self.cards = {}, {}, {}, {}
             self.snooze_buttons, self.snooze_rows = {}, {}
             self.illustrations, self.illustration_widgets = {}, {}
+            self._inline_actions = []
             logical_width = row_width/scale
             dense = logical_width < 290
             narrow = logical_width < 540
@@ -491,12 +552,15 @@ class ReminderWindow:
             self.text_font.configure(size=min(layout.message, 10 if dense else 12) if narrow else layout.message)
             self.button_font.configure(size=min(layout.action, 9 if dense else 11) if narrow else layout.action)
             self.done_font.configure(size=self.button_font.cget("size"))
-            for kind, choices in zip(kinds, actions):
-                self._build_row(kind, token, private, choices, layout, row_width, scale)
-            if expanded in self.snooze_rows:
-                self._expand_snooze(expanded)
+            rows = [self._build_row(kind, token, private, choices, layout, row_width, scale)
+                    for kind, choices in zip(kinds, actions)]
             tk.Frame(self.frame, height=round((4 if dense else 7 if not self.banner else 13)*scale),
                      background=SHELL).pack(fill="x")
+            self._pair_height = pair_height
+            if pair_height is not None:
+                self._fit_pair(rows, pair_height, scale)
+            if expanded in self.snooze_rows:
+                self._expand_snooze(expanded)
             self.key = key
         measurement = area, width, row_width, border, caption
         if changed or measurement != self.measurement:
@@ -540,6 +604,10 @@ class ReminderWindow:
         else:
             self.scrollbar.pack_forget()
             canvas_width = width-2*self.rim
+        # Keep the space budgeted for the scrollbar when it is hidden.
+        # The paper can grow without the buttons jumping on expansion.
+        for actions, gap in self._inline_actions:
+            actions.grid_configure(padx=(gap, max(0, canvas_width-row_width)))
         self.canvas.configure(width=canvas_width, height=visible_height,
                               scrollregion=(0, 0, canvas_width, height))
         self.canvas.itemconfigure(self.content, width=canvas_width, height=height)
@@ -551,10 +619,24 @@ class ReminderWindow:
         if self.banner:
             x, y = area.x, area.y
         elif self.display_position == "pet":
-            x = self.root.winfo_x()+self.root.winfo_width()//2-outer_width//2
-            y = self.root.winfo_y()-outer_height-8
-            if y < area.y:
-                y = self.root.winfo_y()+self.root.winfo_height()+8
+            actor = Rect(self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width(), self.root.winfo_height())
+            anchor = beside_pet(area, actor, outer_width, outer_height, previous=self.follow_anchor)
+            if actor.overlap(Rect(anchor.x, anchor.y, outer_width, outer_height)):
+                # Only reflow when even the best full-size placement covers
+                # Lulu. Allow for the window frame and a vertical scrollbar.
+                kinds, token, private, actions, _, scale = self.key
+                room = max(actor.x-area.x, area.right-actor.right)-8-2*border
+                minimum = round(230*scale)+2*self.rim
+                if len(kinds) > 1 or self.scrollbar.winfo_manager():
+                    minimum += self.scrollbar.winfo_reqwidth()
+                if minimum <= room < width:
+                    # A width that also fits beside a centered pet stays
+                    # usable as the pet moves from one side to the other.
+                    centered = (area.width-actor.width)//2-8-2*border
+                    return self._layout(kinds, token, area, private, actions,
+                                        side_width=min(room, max(minimum, centered)))
+            x, y = anchor.x, anchor.y
+            self.follow_anchor = Rect(x, y, outer_width, outer_height)
         else:
             y = (area.y+(area.height-outer_height)//2 if self.display_position == "center"
                  else area.y+max(16, area.height//20))
@@ -576,6 +658,7 @@ class ReminderWindow:
             for button in (*self.buttons.values(), *self.snooze_buttons.values()):
                 button.cancel()
             self.measurement = None
+            self.follow_anchor = None
             self.window.withdraw()
             self.visible = False
 

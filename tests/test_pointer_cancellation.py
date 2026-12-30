@@ -17,9 +17,7 @@ class PointerCancellationTests(TestCase):
     def setUp(self):
         desktop.DesktopWindowV3Tests.setUp(self)
         self.now = self.window._now()
-        clock = patch("time.monotonic", side_effect=lambda: self.now)
-        clock.start()
-        self.addCleanup(clock.stop)
+        self.enterContext(patch("time.monotonic", new=lambda: self.now))
         self.root.focus_force()
         self.root.update()
 
@@ -87,7 +85,7 @@ class PointerCancellationTests(TestCase):
         press = self.event(96, 75)
         w._on_press(press)
         self.assertTrue(w.companion.touching_head)
-        with patch("lulu_pet.window_styles.set_passthrough"):
+        with patch("lulu_pet.window_styles.set_passthrough", new=Mock(return_value=None)):
             w._set_observation(True)
             self.assert_released()
             w._set_observation(False)
@@ -127,6 +125,7 @@ class PointerCancellationTests(TestCase):
                 self.root.event_generate(key)
                 self.root.update()
                 popup.assert_called_once()
+                self.assertEqual(popup.call_args.kwargs.get("entry"), 0)
                 x, y = popup.call_args.args[:2]
                 self.assertTrue(w.label.winfo_rootx() <= x < w.label.winfo_rootx()+w.label.winfo_width())
                 self.assertTrue(w.label.winfo_rooty() <= y < w.label.winfo_rooty()+w.label.winfo_height())

@@ -1,5 +1,6 @@
 """Tray callbacks communicate through a queue; only Tk's main thread touches Tk."""
 
+from dataclasses import dataclass
 import logging
 import os
 import sys
@@ -16,14 +17,34 @@ MENU_ITEMS = (
     ("纯观赏（点击穿透）", "observe"),
     ("大小与屏幕设置", "settings"),
     ("生活提醒", "reminders"),
-    ("稍后提醒", "reminder_later"),
-    ("跳过当前提醒", "reminder_skip"),
-    ("免打扰30分钟", "reminders_mute"),
+    ("延后 10 分钟（仅本批可延后项）", "reminder_later"),
+    ("跳过本批全部提醒", "reminder_skip"),
+    ("免打扰 30 分钟", "reminders_mute"),
     ("结束免打扰", "reminders_resume"),
     ("结束橘子游戏", "cancel_fetch"),
     ("回到桌角", "home"),
     ("退出陪伴试玩", "quit"),
 )
+
+
+@dataclass(frozen=True)
+class TrayReminderReply:
+    response: str
+    token: int
+
+
+class _TrayCommands(SimpleQueue):
+    # The Tk thread publishes just the current number. Native callbacks
+    # never reach into the scheduler or a possibly retired Tk window.
+    offered = None
+
+    def put(self, item, block=True, timeout=None):
+        if item in ("reminder_later", "reminder_skip"):
+            token = self.offered
+            if token is None:
+                return
+            item = TrayReminderReply("later" if item == "reminder_later" else "skip", token)
+        super().put(item, block, timeout)
 
 
 def _stop_icon(icon):
@@ -42,12 +63,15 @@ def _stop_icon(icon):
 class TrayBridge:
     def __init__(self,image_path):
         self.image_path=image_path
-        self.commands=SimpleQueue()
+        self.commands = _TrayCommands()
         self.icon=None
         self.status_menu=None
         self.closed=False
         self._startup_finished=False
         self._lifecycle_lock=Lock()
+
+    def set_reminder_offer(self, token):
+        self.commands.offered = token
 
     def start(self):
         if sys.platform == "darwin":
@@ -102,6 +126,7 @@ class TrayBridge:
             if self.closed:
                 return
             self.closed=True
+            self.commands.offered = None
             icon = self.icon if self._startup_finished else None
         if icon is not None:
             _stop_icon(icon)

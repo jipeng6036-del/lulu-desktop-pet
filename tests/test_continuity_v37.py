@@ -3,6 +3,7 @@ import unittest
 
 from PIL import Image
 from lulu_pet.animation import SpriteAnimator
+from lulu_pet.desktop_image import ALPHA_TABLE
 
 
 ASSETS = Path(__file__).resolve().parents[1]/'assets/lulu'
@@ -63,3 +64,26 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(visible(changed.crop((0, 0, 192, 120))), visible(original.crop((0, 0, 192, 120))))
         self.assertEqual(visible(changed.crop((0, 170, 192, 208))), visible(original.crop((0, 170, 192, 208))))
         self.assertNotEqual(visible(changed), visible(original))
+
+    def test_the_standing_pouch_has_the_same_limits_on_both_layers(self):
+        from lulu_pet.animation import sway_accessory
+        for scale, path in ((1, "idle/frame_001.png"), (2, "daily-detail/idle-frame_001.png")):
+            with self.subTest(scale=scale):
+                with Image.open(ASSETS/path) as source:
+                    image = source.convert("RGBA")
+                self.assertEqual(image.size, (192*scale, 208*scale))
+                changed = sway_accessory(image, 1.78, standing=True)
+                self.assertEqual(changed.size, image.size)
+                self.assertIs(sway_accessory(image, 0, standing=True), image)
+                for box in ((0, 0, 192, 122), (0, 174, 192, 208), (98, 122, 192, 174)):
+                    clip = tuple(i*scale for i in box)
+                    self.assertEqual(visible(changed.crop(clip)), visible(image.crop(clip)))
+                fish = tuple(i*scale for i in (50, 134, 83, 164))
+                self.assertNotEqual(visible(changed.crop(fish)), visible(image.crop(fish)))
+                silhouette = image.getchannel("A").point(ALPHA_TABLE).tobytes()
+                for amount in (1.78, -.82):
+                    frame = sway_accessory(image, amount, standing=True)
+                    self.assertTrue(frame.getchannel("A").point(ALPHA_TABLE).tobytes() == silhouette)
+                    for left, top, right, bottom in ((28, 132, 48, 160), (48, 164, 92, 174)):
+                        clip = (left*scale, top*scale, right*scale, bottom*scale)
+                        self.assertTrue(visible(frame.crop(clip)) == visible(image.crop(clip)))

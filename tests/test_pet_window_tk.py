@@ -10,14 +10,14 @@ from lulu_pet.companion import Action, Companion, Gaze, begin, pose_for
 from lulu_pet.movement import Point
 from lulu_pet.pet_state import PetMood
 from lulu_pet.pet_window import PetWindow
+from window_test_support import capture_callback_errors
 
 
 class PetWindowTkTests(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
         self.root.withdraw()
-        self.callback_errors = []
-        self.root.report_callback_exception = lambda *error: self.callback_errors.append(error)
+        self.callback_errors = capture_callback_errors(self.root)
         self.window = PetWindow(self.root, Path(__file__).resolve().parents[1] / "assets" / "lulu")
         if sys.platform == "darwin":
             # Aqua can report a 1x1 client area until a withdrawn window maps.
@@ -197,10 +197,176 @@ class PetWindowTkTests(unittest.TestCase):
         self.tick_state(100.6)
         self.root.after_cancel(self.window.motion_job)
         x, y = self.window.label.winfo_rootx(), self.window.label.winfo_rooty()
-        with patch("lulu_pet.pet_window.desktop_pointer", return_value=Point(x + 50, y + 90)), \
+        with patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(x + 50, y + 90)), \
              patch("lulu_pet.pet_window.time.monotonic", return_value=100.7):
             self.window._advance_motion()
         self.assertEqual(self.window.companion.action, Action.CONTACT)
+
+    def raise_palm(self, at=101.15):
+        w = self.window
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=100.):
+            w._highfive_from_menu()
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=at):
+            w._show_current_frame()
+        return self.event_at(round(50*w.render_scale), round(90*w.render_scale))
+
+    def test_fast_palm_click_works_without_a_hover_tick_and_a_second_click_keeps_the_pose(self):
+        w = self.window
+        palm = self.raise_palm()
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.15):
+            w._on_press(palm)
+            self.assertEqual(w.companion.action, Action.HIGHFIVE)
+            self.assertEqual(w.bond.highfives, 0)
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.19):
+            w._on_release(palm)
+            w._on_release(palm)
+        self.assertEqual(w.companion.action, Action.CONTACT)
+        self.assertEqual((w.bond.highfives, w.bond.pets), (1, 0))
+        self.assertFalse(w._pointer_down)
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.28):
+            w._on_double_click(palm)
+            w._on_release(palm)
+        self.assertEqual((w.companion.action, w.companion.started_at), (Action.CONTACT, 101.19))
+        self.assertEqual((w.bond.highfives, w.bond.pets), (1, 0))
+        self.assertFalse(w._pointer_down)
+
+    def test_hover_then_press_on_the_raised_palm_preserves_one_reply(self):
+        w = self.window
+        palm = self.raise_palm()
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.15), \
+             patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(palm.x_root, palm.y_root)):
+            w._tick_motion()
+        self.assertEqual(w.companion.action, Action.CONTACT)
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.20), \
+             patch.object(w, "_record_bond") as award_again:
+            w._on_press(palm)
+            w._on_release(palm)
+            award_again.assert_not_called()
+        self.assertEqual((w.companion.action, w.companion.started_at), (Action.CONTACT, 101.15))
+        self.assertEqual(w.bond.highfives, 1)
+        self.assertFalse(w._pointer_down)
+
+    def test_cancelled_palm_click_needs_a_fresh_approach_and_late_up_is_inert(self):
+        w = self.window
+        palm = self.raise_palm()
+        point = Point(palm.x_root, palm.y_root)
+        cursor = point
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.18), \
+             patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: cursor):
+            w._on_press(palm)
+            w._on_escape(None)
+            w._on_release(palm)
+            w._tick_motion()
+            self.assertFalse(w._pointer_down)
+            self.assertEqual(w.bond.highfives, 0)
+            cursor = Point(point.x+round(55*w.render_scale), point.y)
+            w._tick_motion()
+            cursor = point
+            w._tick_motion()
+        self.assertEqual((w.companion.action, w.bond.highfives), (Action.CONTACT, 1))
+
+    def test_dragging_from_the_palm_does_not_count_as_a_highfive(self):
+        w = self.window
+        palm = self.raise_palm()
+        target = SimpleNamespace(x_root=palm.x_root-45, y_root=palm.y_root)
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.15):
+            w._on_press(palm)
+            w._on_drag(target)
+            self.assertTrue(w.drag_active)
+            w._on_release(target)
+        self.assertEqual(w.bond.highfives, 0)
+        self.assertFalse(w._pointer_down)
+
+    def test_a_press_on_the_last_raised_frame_holds_the_visible_palm_until_release(self):
+        w = self.window
+        palm = self.raise_palm(at=104.36)
+        shown = w.animator.dense_token
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=104.36):
+            w._on_press(palm)
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=104.65):
+            w._show_current_frame()
+            self.assertEqual(w.animator.dense_token, shown)
+            self.assertEqual(w.bond.highfives, 0)
+            w._on_release(palm)
+        self.assertEqual((w.companion.action, w.bond.highfives), (Action.CONTACT, 1))
+        self.assertFalse(w._pointer_down)
+
+    def test_a_press_between_the_last_raised_frame_and_the_next_paint_uses_the_shown_pose(self):
+        w = self.window
+        palm = self.raise_palm(at=104.39)
+        self.assertEqual(w.animator.dense_token[0], "highfive-loop")
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=104.41):
+            w._on_press(palm)
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=104.51):
+            w._on_release(palm)
+        self.assertEqual((w.companion.action, w.bond.highfives), (Action.CONTACT, 1))
+
+    def test_a_drag_passing_over_the_palm_cannot_award_a_hover_after_escape(self):
+        w = self.window
+        palm = self.raise_palm()
+        inside = Point(palm.x_root, palm.y_root)
+        away = Point(palm.x_root+round(55*w.render_scale), palm.y_root)
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.22), \
+                patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: cursor), \
+                patch("lulu_pet.pet_window.pointer_buttons_pressed", new=lambda: held):
+            for cancel in (False, True):
+                with self.subTest(cancel=cancel):
+                    held = True
+                    if cancel:
+                        w._on_press(palm)
+                        w._on_escape(None)
+                    for cursor in (away, inside, away, inside):
+                        w._tick_motion()
+                    held = False
+                    w._tick_motion()
+                    self.assertEqual((w.companion.action, w.bond.highfives), (Action.HIGHFIVE, 0))
+                    cursor = away
+                    w._tick_motion()
+            cursor = inside
+            w._tick_motion()
+        self.assertEqual((w.companion.action, w.bond.highfives), (Action.CONTACT, 1))
+
+    def test_palm_hit_area_returns_to_the_cheek_as_the_hand_lowers(self):
+        w = self.window
+        palm = self.raise_palm()
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.15), \
+             patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(palm.x_root, palm.y_root)):
+            w._tick_motion()
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.78):
+            w._show_current_frame()
+            w._on_press(palm)
+            self.assertEqual(w.companion.action, Action.PET)
+            w._on_release(palm)
+        self.assertEqual(w.bond.highfives, 1)
+
+    def test_paused_palm_resumes_on_a_direct_click_without_expiring(self):
+        w = self.window
+        palm = self.raise_palm()
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.15):
+            w.paused_var.set(True)
+            w._toggle_paused()
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=131.15):
+            w._on_press(palm)
+            w._on_release(palm)
+        self.assertFalse(w.state.paused)
+        self.assertEqual(w.companion.action, Action.CONTACT)
+        self.assertEqual(w.bond.highfives, 1)
+
+    def test_cheek_next_to_raised_palm_still_accepts_a_head_stroke(self):
+        w = self.window
+        self.raise_palm()
+        cheek = self.event_at(round(69*w.render_scale), round(90*w.render_scale))
+        with patch("lulu_pet.pet_window.time.monotonic", return_value=101.15), \
+             patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: cursor):
+            for x, y in ((74, 70), (69, 90)):
+                target = self.event_at(round(x*w.render_scale), round(y*w.render_scale))
+                cursor = Point(target.x_root, target.y_root)
+                w._tick_motion()
+                self.assertEqual(w.companion.action, Action.HIGHFIVE)
+            w._on_press(cheek)
+            self.assertEqual(w.companion.action, Action.PET)
+            w._on_release(cheek)
+        self.assertEqual(w.bond.highfives, 0)
 
     def test_quiet_mode_suppresses_habits_and_neglect_can_settle_to_sleep(self):
         self.window.state = replace(self.window.state, quiet_mode=True, last_interaction_at=0.0)
@@ -304,7 +470,7 @@ class PetWindowTkTests(unittest.TestCase):
 
     def test_hovering_near_crown_lowers_head_after_a_short_wait(self):
         x, y = self.window.label.winfo_rootx(), self.window.label.winfo_rooty()
-        with patch("lulu_pet.pet_window.desktop_pointer", return_value=Point(x + 96, y + 30)):
+        with patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(x + 96, y + 30)):
             for step in range(36):
                 self.root.after_cancel(self.window.motion_job)
                 with patch("lulu_pet.pet_window.time.monotonic", return_value=100.0 + step * 0.033):

@@ -1,8 +1,11 @@
 """Finish an interrupted gesture from the last frame the user actually saw."""
 from dataclasses import dataclass
 
-IDLE_PAW_CLIPS = {"idle_stretch": "idle-shoulder", "idle_cheek": "idle-cheek"}
-IDLE_PAW_DRAG_EXIT_LIMIT = .17
+PAW_EXIT_CLIPS = {"idle_stretch": "idle-shoulder", "idle_full_stretch": "rest-stretch",
+                  "idle_cheek": "idle-cheek", "break_stretch": "rest-stretch"}
+# Drag restarts the 30 Hz presentation clock. Aim halfway between ticks
+# four and five so timer jitter does not defer the final pose by a tick.
+IDLE_PAW_DRAG_EXIT_LIMIT = .15
 
 @dataclass
 class GestureExit:
@@ -83,16 +86,22 @@ def gesture_exit(library, previous, token, upcoming, now, first_pose):
         return None
     if upcoming == "fetch" and previous in {"recovery-ready", "recovery-tracking"}:
         return None
+    if previous == "recovery-tracking" and upcoming in {"recovery-offer", "deliver"}:
+        # A cancelled pickup has already put the orange back in Lulu's
+        # hands. Finishing the empty-paw release would leave it floating.
+        return None
     name,index=token
     last=library.count(name)-1
     if last<1:return None
 
-    if name == IDLE_PAW_CLIPS.get(previous):
-        if index == 0:
+    if name == PAW_EXIT_CLIPS.get(previous):
+        # The short tracks reverse in place. The full stretch has its
+        # own descent and ends at rest with both eyes open.
+        end = last if name == "rest-stretch" and index >= last / 2 else 0
+        if index == end:
             return None
-        # Both the rise and fall share the same grounded arm path.
         cap = IDLE_PAW_DRAG_EXIT_LIMIT if upcoming == "lift" else .34
-        return GestureExit(now, min(cap, index / library.fps), ((name, index, 0),), first_pose, token)
+        return GestureExit(now, min(cap, abs(index-end) / library.fps), ((name, index, end),), first_pose, token)
     if previous in {"brush","brush-exit"}:
         if name not in {"pet-enter","pet-loop","brush","brush-exit"}:
             return None
@@ -117,8 +126,20 @@ def gesture_exit(library, previous, token, upcoming, now, first_pose):
             segments=[(name,index,index//4*4),("touch-relax-enter",index//4,0)]
         elif name == "gemini-nuzzle":
             # The bank stores four strengths for each authored exposure.
-            # Follow the currently displayed exposure down to its entry pose.
             exposure, strength = divmod(index, 4)
+            final = last // 4
+            if exposure >= final - 3 and strength == 0:
+                # The eyes are already open. The entry bridge would shut
+                # them again, followed by a second, unrelated release.
+                return None
+            if exposure >= final / 2 and exposure < final:
+                # From the return stroke follow the actual film forward,
+                # tapering its strength as the hand comes away.
+                cells = [4*i + round(strength * (final-i) / (final-exposure))
+                         for i in range(exposure, final+1)]
+                return GestureExit(now, min(.55, len(cells)/library.fps),
+                                   tuple((name, cell, cell) for cell in cells), first_pose, token)
+            # An interruption on the way in still uses the held contact pose.
             segments = []
             for step in range(strength, -1, -1):
                 cell = exposure * 4 + step
@@ -142,6 +163,10 @@ def gesture_exit(library, previous, token, upcoming, now, first_pose):
     elif previous in {"shy_glance", "work_breathe", "look_far_offer", "invite_dance"} and name in {
             "rest-look", "look-far", "dance-routine-gentle"}:
         segments = [(name, index, 0 if name == "rest-look" or index < last / 2 else last)]
+    elif previous == "pouch_invite" and name == "feed-open":
+        if upcoming == "feed":
+            return None
+        segments = [(name, index, 0)]
     elif name in {"wake", "work-nap-wake"}:
         segments = [(name, index, last)]
     elif name == "recovery-offer":
@@ -173,7 +198,9 @@ def gesture_exit(library, previous, token, upcoming, now, first_pose):
         segments=[(name,index,end)]
     elif name == "nest-wake" and upcoming not in {"lift", "wake"}:
         segments = [(name, index, last)]
-    elif name == "nest-enter" and previous == "wake" and upcoming not in {"lift", "wake"}:
+    elif (previous == "wake" and name in {"nest-enter", "sleep-enter", "work-nap-enter"}
+          and upcoming not in {"lift", "wake"}):
+        # A wake interrupted the descent and is playing these frames in reverse.
         segments = [(name, index, 0)]
     elif name.startswith("act-") and previous==name[4:]:
         # Bag search, a mistaken gift and stowing already share raised-paw endpoints.

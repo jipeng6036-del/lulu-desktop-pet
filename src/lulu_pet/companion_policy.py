@@ -15,6 +15,9 @@ class CompanionPolicy:
     @staticmethod
     def reminder_presentation_blocked(*, interacting, settings_visible, panel_visible,
                                       menu_open, rest_idle, returning, manual_waiting,
-                                      action_available):
-        return (interacting or settings_visible or panel_visible or menu_open or not rest_idle
+                                      action_available, already_shown=False):
+        # Browsing holds back new notices. An existing response window
+        # keeps its original deadline while the controls cover it.
+        browsing = settings_visible or panel_visible or menu_open
+        return (interacting or (browsing and not already_shown) or not rest_idle
                 or returning or manual_waiting or not action_available)

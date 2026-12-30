@@ -26,6 +26,29 @@ class MotionHandoffTests(unittest.TestCase):
             self.assertEqual(self.actor.dense_token[0],"work-nap-enter")
             self.assertLess(self.actor.dense_token[1],prior[1])
 
+    def check_interrupted_rise(self, action, clip):
+        self.draw(action, 100., .4)
+        self.draw("wake", 100.1)
+        shown = self.draw("wake", 100.22, .12)
+        name, index = self.actor.dense_token
+        self.assertEqual(name, clip)
+        self.assertGreater(index, 1)
+        # The state timer can finish waking up before the next paint.
+        end = self.actor.finish_reaction_before("none", 100.6, shown)
+        self.assertIsNotNone(end)
+        first = self.draw("none", 100.6)
+        self.assertTrue(first.tobytes() == shown.tobytes())
+        self.draw("none", (100.6+end)/2)
+        self.assertLess(self.actor.dense_token[1], index)
+        self.draw("none", end+.001)
+        self.assertEqual(self.actor.dense_token, (clip, 0))
+
+    def test_interrupted_rise_from_sleep_lands_from_the_last_frame(self):
+        self.check_interrupted_rise("sleep", "sleep-enter")
+
+    def test_interrupted_rise_from_work_nap_lands_from_the_last_frame(self):
+        self.check_interrupted_rise("work_nap", "work-nap-enter")
+
     def test_work_loop_moves_chest_with_feet_at_same_height(self):
         frames=[self.draw("work_nap",100+i/30,2+i/30,calm=True) for i in range(16)]
         self.assertGreaterEqual(len({im.crop((63,105,130,152)).tobytes() for im in frames}),3)

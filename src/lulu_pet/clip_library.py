@@ -2,12 +2,16 @@
 
 from collections import OrderedDict
 from collections.abc import Iterable
+from concurrent.futures import Future
+from dataclasses import dataclass
 import json
 from io import BytesIO
 from zipfile import ZipFile, BadZipFile
 import logging
 from pathlib import Path
+from threading import Lock
 import time
+from weakref import ref
 import zlib
 
 from lulu_pet.interaction import GaitTargets
@@ -22,6 +26,52 @@ PAGE_CACHE_LIMIT = 18
 RECHECK_SECONDS = 5
 
 
+@dataclass(frozen=True)
+class _ExpectedAtlas:
+    key: tuple[str, str, int]
+    stamp: tuple
+    future: Future
+
+
+class _DetailArchives:
+    """Share only archive health between readers, never their images or open files."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._changes = {}
+        self.failures = 0
+
+    def failed(self, file, version, signature):
+        with self._lock:
+            current = self._changes.get(file)
+            if current is None or current[0] == version and current[1] is None:
+                self._changes[file] = version + 1, signature, time.monotonic() + RECHECK_SECONDS
+                self.failures += 1
+
+    def changed(self, opened, versions):
+        with self._lock:
+            return [file for file in opened
+                    if file in self._changes and versions.get(file, 0) != self._changes[file][0]]
+
+    def read(self, file, stat, *, check=False):
+        with self._lock:
+            current = self._changes.get(file)
+        if current is None:
+            return 0, None
+        version, failed, check_at = current
+        if failed is None or not check and time.monotonic() < check_at:
+            return version, failed
+        # Never hold the cross-thread lock across I/O, including on recovery.
+        signature = stat(file)
+        with self._lock:
+            if self._changes[file] is current:
+                if signature != failed:
+                    self._changes[file] = version + 1, None, 0
+                else:
+                    self._changes[file] = version, failed, time.monotonic() + RECHECK_SECONDS
+            return self._changes[file][:2]
+
+
 class ClipLibrary:
     def __init__(self, root: Path, cache_limit: int = 2, *, compact: bool = False,
                  page_cache_limit: int = PAGE_CACHE_LIMIT) -> None:
@@ -31,13 +81,18 @@ class ClipLibrary:
         self.compact = compact
         self.cache=OrderedDict()
         self.prepared = {}
+        self._expected = None
+        self._retiring_read = None
         self.failed = {}
         self.specs={}
         self.pages=OrderedDict()
         self._page_archives: OrderedDict[str, ZipFile] = OrderedDict()
+        self._opened_states = {}
         self._page_sources = {}
         self.unavailable_pages=set()
         self._broken_archives = {}
+        self._detail_archives = _DetailArchives()
+        self._detail_versions = {}
         self.detail_key=None
         self.detail_atlas=None
         self.detail_failed = {}
@@ -63,10 +118,14 @@ class ClipLibrary:
         try:
             archive = self._page_archives.get(filename)
             if archive is None:
+                # Stamp the file before opening it. Recording the path after a
+                # decode error could blacklist a replacement we never read.
+                self._opened_states[filename] = self._file_state(filename)
                 archive = ZipFile(self.root / filename)
                 self._page_archives[filename] = archive
                 if len(self._page_archives) > PAGE_ARCHIVE_LIMIT:
-                    _, old = self._page_archives.popitem(last=False)
+                    retired, old = self._page_archives.popitem(last=False)
+                    del self._opened_states[retired]
                     old.close()
             self._page_archives.move_to_end(filename)
             with Image.open(BytesIO(archive.read(f"{index}.webp"))) as im:
@@ -75,23 +134,61 @@ class ClipLibrary:
                 frame=im.convert("RGBA")
         except (OSError, ValueError, KeyError, RuntimeError, EOFError, BadZipFile, zlib.error):
             self.unavailable_pages.add(filename)
-            self._broken_archives[filename] = self._file_state(filename)
-            broken = self._page_archives.pop(filename, None)
-            if broken is not None:
-                broken.close()
-            # No frame from this archive can be reached while the atlas is
-            # the fallback. Drop both references, including partially filled loops.
-            for key in tuple(self.pages):
-                if key[0] == filename:
-                    del self.pages[key]
-            for clip, cached in tuple(self.cache.items()):
-                if isinstance(cached, dict) and self.specs[clip].get("pages") == filename:
-                    del self.cache[clip]
+            self._broken_archives[filename] = self._opened_states[filename]
+            self._drop_archive(filename)
             return None
         frame.info["lulu_frame"]=(name,index)
         self.pages[key]=frame
         self.trim_pages(self.page_cache_limit)
         return frame
+
+    def _drop_archive(self, filename):
+        broken = self._page_archives.pop(filename, None)
+        self._opened_states.pop(filename, None)
+        if broken is not None:
+            broken.close()
+        # Drop both references, including partially filled loops.
+        for key in tuple(self.pages):
+            if key[0] == filename:
+                del self.pages[key]
+        for clip, cached in tuple(self.cache.items()):
+            if isinstance(cached, dict) and self.specs[clip].get("pages") == filename:
+                del self.cache[clip]
+
+    def detail_reader(self):
+        """Create a background reader that observes the same fallback decisions."""
+        reader = ClipLibrary(self.root)
+        reader._detail_archives = self._detail_archives
+        return reader
+
+    @property
+    def detail_failures(self):
+        return self._detail_archives.failures
+
+    def release_stale_details(self):
+        """Release failed handles even when the next pose uses a different ZIP."""
+        for file in self._detail_archives.changed(self._page_archives, self._detail_versions):
+            self._drop_archive(file)
+
+    def detail_version(self, name, *, check=False):
+        """Retire local handles and cached poses on their owning thread."""
+        file = self.specs.get(name, {}).get("detail_pages")
+        if not isinstance(file, str):
+            return 0
+        version, failed = self._detail_archives.read(file, self._file_state, check=check)
+        if self._detail_versions.get(file, 0) != version:
+            self._drop_archive(file)
+            self._detail_versions[file] = version
+            if failed is not None:
+                self.unavailable_pages.add(file)
+                self._broken_archives[file] = failed
+            else:
+                self.unavailable_pages.discard(file)
+                self._broken_archives.pop(file, None)
+                self.detail_failed.pop(name, None)
+                if name == self.detail_key:
+                    self.detail_key = self.detail_atlas = None
+        return version
 
     def trim_pages(self, limit):
         """Retain the most recently used decoded poses, without reopening archives."""
@@ -101,9 +198,11 @@ class ClipLibrary:
 
     def close(self) -> None:
         """Release cached page archives and decoded images."""
+        self.cancel_expected()
         while self._page_archives:
             _, archive = self._page_archives.popitem()
             archive.close()
+        self._opened_states.clear()
         self.pages.clear()
         self._page_sources.clear()
         self.cache.clear()
@@ -112,6 +211,8 @@ class ClipLibrary:
         self.detail_failed.clear()
         self.unavailable_pages.clear()
         self._broken_archives.clear()
+        self._detail_versions.clear()
+        self._detail_archives = _DetailArchives()
         self.detail_key = None
         self.detail_atlas = None
 
@@ -171,6 +272,7 @@ class ClipLibrary:
         if not isinstance(token,tuple) or len(token)!=2:
             return None
         name,index=token
+        self.detail_version(name)
         spec=self.specs.get(name,{})
         file=spec.get("detail_file")
         if not file or (name in self.detail_failed and self._waiting_for_repair(name, detail=True)):
@@ -179,11 +281,15 @@ class ClipLibrary:
         if type(index) is not int or not 0<=index<count:
             return None
         if self._broken_archives and name != self.detail_key:
-            self._check_archive(spec.get("detail_pages"))
+            # The fallback atlas may have been evicted before the retry timer.
+            self.detail_version(name, check=True)
         frame = self.detail_page(name, index)
         if frame is not None:
             return frame
         if name!=self.detail_key:
+            # Keep the stamp of the atlas we tried, even if its replacement
+            # becomes visible while Pillow is reporting a failed open.
+            sources = self._source_state(name, True)
             try:
                 if Path(file).name!=file or not file.endswith(".webp"):
                     raise ValueError("Invalid detail atlas filename")
@@ -193,7 +299,7 @@ class ClipLibrary:
                     self.detail_atlas=image.convert("RGBA")
                 self.detail_key=name
             except (OSError,ValueError,TypeError):
-                self.detail_failed[name] = time.monotonic()+RECHECK_SECONDS, self._source_state(name, True)
+                self.detail_failed[name] = time.monotonic()+RECHECK_SECONDS, sources
                 return None
         x=index%self.columns*384
         y=index//self.columns*416
@@ -206,10 +312,90 @@ class ClipLibrary:
         count = spec.get("frames")
         if type(count) is not int or not 0 <= index < count:
             return None
-        return self._page(name, index, filename, (384, 416)) if filename else None
+        if not isinstance(filename, str) or not filename:
+            return None
+        # A retry deadline can pass during a miss. Give a newly healthy
+        # archive one read before considering a missing fallback atlas.
+        for _ in range(2):
+            version = self.detail_version(name)
+            frame = self._page(name, index, filename, (384, 416))
+            if frame is None and filename in self._broken_archives:
+                self._detail_archives.failed(filename, version, self._broken_archives[filename])
+            if self.detail_version(name) == version:
+                return frame
+            if filename in self.unavailable_pages:
+                return None
+        return None
 
     def count(self, name: str) -> int:
         return self.specs.get(name,{}).get("frames",0)
+
+    def copy_loaded_frame(self, token):
+        """Give a decoder its own pose without I/O or changing atlas recency."""
+        name, index = token
+        frames = self.prepared.get(name) or self.cache.get(name)
+        if self.compact or not isinstance(frames, list) or not 0 <= index < len(frames):
+            return None
+        return frames[index].copy()
+
+    def cancel_expected(self):
+        if self._expected is not None:
+            future = self._expected.future
+            if not future.cancel() and not future.done():
+                # The executor still owns this read. Keep its slot reserved
+                # but never retain the completed pixels or adopt them later.
+                self._retiring_read = ref(future)
+            self._expected = None
+
+    def reading_expression(self, name):
+        planned = self._expected
+        return planned is not None and planned.key[0] == name and not planned.future.done()
+
+    def expect_expression(self, name, worker):
+        """Read just the next atlas. Only frame() may admit it to the LRU."""
+        if (worker is None or self.compact or name in self.cache or name in self.prepared
+                or name in self.failed or not name.startswith(("join-", "expression-"))):
+            return False
+        spec = self.specs.get(name, {})
+        file, count = spec.get("file"), spec.get("frames")
+        if (spec.get("pages") or type(count) is not int or not 1 <= count <= 72
+                or not isinstance(file, str) or Path(file).name != file or not file.endswith(".webp")):
+            return False
+        key = name, file, count
+        previous = self._expected
+        if previous is not None:
+            if previous.key == key:
+                return not previous.future.done()
+            self.cancel_expected()
+        if self._retiring_read is not None:
+            retiring = self._retiring_read()
+            if retiring is not None and not retiring.done():
+                return False
+            self._retiring_read = None
+        stamp = self._file_state(file)
+        try:
+            future = worker.submit(self._decode, *key)
+        except (OSError, RuntimeError):
+            return False
+        self._expected = _ExpectedAtlas(key, stamp, future)
+        return True
+
+    def _take_expected(self, name, file, count):
+        planned = self._expected
+        if planned is None or planned.key[0] != name:
+            return None
+        if planned.key != (name, file, count) or not planned.future.done():
+            self.cancel_expected()
+            return None
+        self._expected = None
+        if self._file_state(file) != planned.stamp:
+            return None
+        try:
+            return planned.future.result()
+        except Exception:
+            # Foreground loading retains all normal validation, fallbacks
+            # and repair checks. Failed speculation never marks a clip bad.
+            return None
 
     def prepare(self, names: Iterable[str], *, frame_limit: int = PREPARED_FRAME_LIMIT) -> None:
         """Decode small, frequently entered clips before interactive playback."""
@@ -298,7 +484,9 @@ class ClipLibrary:
                 if type(count) is not int or not 1 <= count <= 180:
                     raise ValueError("Invalid atlas length")
                 try:
-                    frames = self._decode(name, spec["file"], count)
+                    frames = self._take_expected(name, spec["file"], count)
+                    if frames is None:
+                        frames = self._decode(name, spec["file"], count)
                 except (OSError, ValueError, KeyError) as error:
                     if "fallback_file" not in spec:
                         raise

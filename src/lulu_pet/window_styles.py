@@ -7,8 +7,11 @@ from functools import lru_cache
 import logging
 import os
 import sys
+from threading import Thread
+from time import monotonic
 import tkinter as tk
 from tkinter import ttk
+from weakref import ref
 
 from lulu_pet.movement import Point
 
@@ -91,6 +94,23 @@ def bind_context_menu(widget, callback):
         widget.bind("<Control-Button-1>", context)
 
 
+def _arm_escape_watch(root, check_release):
+    # Keep this function outside the bindings. Mutually recursive closures
+    # would retain a Tk interpreter until an arbitrary thread ran cyclic GC.
+    def watch_release():
+        # Key-up can target an already destroyed control. The newly focused
+        # widget may stay focused all the way through the next press.
+        root._lulu_escape_job = None
+        check_release()
+        _arm_escape_watch(root, check_release)
+
+    # An inactive thread's key state may be stale until focus returns.
+    if getattr(root, "_lulu_escape_native", False) and getattr(root, "_lulu_escape_job", None) is None:
+        focused = root.tk.call("focus")
+        if focused and root.tk.call("winfo", "viewable", focused):
+            root._lulu_escape_job = root.after(25, watch_release)
+
+
 def bind_escape(root, window, callback):
     """Use one Escape press for one action, even if it closes the focused window."""
     def down():
@@ -103,7 +123,7 @@ def bind_escape(root, window, callback):
             # without changing the Windows input queue. Only infer a release
             # from a transition if the queue actually saw the key go down.
             root._lulu_escape_native = os.name == "nt" and down()
-            arm_watch()
+            _arm_escape_watch(root, check_release)
             callback(event)
         return "break"
 
@@ -119,20 +139,6 @@ def bind_escape(root, window, callback):
     def check_release(_event=None):
         if getattr(root, "_lulu_escape_held", False) and not down():
             release(None)
-
-    def arm_watch():
-        # An inactive thread's key state may be stale until focus returns.
-        if getattr(root, "_lulu_escape_native", False) and getattr(root, "_lulu_escape_job", None) is None:
-            focused = root.tk.call("focus")
-            if focused and root.tk.call("winfo", "viewable", focused):
-                root._lulu_escape_job = root.after(25, watch_release)
-
-    def watch_release():
-        # Key-up can target an already destroyed control. The newly focused
-        # widget may stay focused all the way through the next press.
-        root._lulu_escape_job = None
-        check_release()
-        arm_watch()
 
     def focus_out(event):
         # The key-up can go to another application after Alt+Tab. Do not
@@ -152,7 +158,7 @@ def bind_escape(root, window, callback):
                 or event.widget is window and getattr(root, "_lulu_escape_away", False)):
             root._lulu_escape_away = False
             check_release()
-            arm_watch()
+            _arm_escape_watch(root, check_release)
 
     window.bind("<Escape>", press)
     window.bind("<KeyRelease-Escape>", release)
@@ -209,6 +215,17 @@ def desktop_pointer(root) -> Point | None:
     if not _mouse_api().GetCursorPos(ctypes.byref(point)):
         return None
     return Point(point.x, point.y)
+
+
+def pointer_buttons_pressed() -> bool:
+    """Exclude nearby drags from hover games without taking mouse capture."""
+    if MACOS:
+        from AppKit import NSEvent
+        return bool(NSEvent.pressedMouseButtons())
+    if os.name == "nt":
+        pressed = _mouse_api().GetAsyncKeyState
+        return any(pressed(button) < 0 for button in (1, 2, 4, 5, 6))
+    return False
 
 
 def native_mouse_state() -> NativeMouseState | None:
@@ -372,17 +389,8 @@ def own_overlay_window(window, root):
             raise OSError("Overlay owner readback mismatch")
 
 
-def noactivate_on_hit(root, widget, matches):
-    """Let a matched widget pixel receive the click without activating Tk."""
-    if MACOS:
-        # The Aqua pet is already an override-redirect window that cannot become key.
-        return True
-    user, hwnd, _, _ = _native(root, flush=False)
-    client = widget.winfo_id()
-    screen_to_client = user.ScreenToClient
-    screen_to_client.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-    screen_to_client.restype = wintypes.BOOL
-    mouse = _mouse_api()
+@lru_cache(maxsize=1)
+def _subclass_api():
     controls = ctypes.WinDLL("comctl32", use_last_error=True)
     result = ctypes.c_ssize_t
     proc_type = ctypes.WINFUNCTYPE(result, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
@@ -396,6 +404,59 @@ def noactivate_on_hit(root, widget, matches):
     forward = controls.DefSubclassProc
     forward.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     forward.restype = result
+    return proc_type, install, remove, forward
+
+
+def physical_key(event):
+    """Win32 Tk reports both Enter keys as Return, with an extended keypad bit."""
+    if os.name == "nt" and event.keysym == "Return" and getattr(event, "state", 0) & 0x40000:
+        return "KP_Enter"
+    return event.keysym
+
+
+def guard_game_repeats(root, interrupted):
+    """Keep a held action key from starting a new turn after a focus change."""
+    if os.name != "nt":
+        return None
+    # Tk receives keyboard messages on the pet's client HWND, even when
+    # the canvas label has focus. The settings editor has its own HWND.
+    _native(root, flush=False)
+    client = root.winfo_id()
+    proc_type, install, remove, forward = _subclass_api()
+    actions = {0x20: "space", 0x0D: "Return"}
+
+    @proc_type
+    def proc(window, message, wparam, lparam, subclass, _):
+        if message == 0x0082:  # WM_NCDESTROY
+            remove(window, callback(), subclass)
+        elif message in (0x0100, 0x0102) and lparam & (1 << 30):
+            # WM_KEYDOWN and the matching translated WM_CHAR can both be
+            # queued. Their previous-state bit is lost in Tk's KeyPress.
+            key = "KP_Enter" if wparam == 0x0D and lparam & (1 << 24) else actions.get(wparam)
+            if key in interrupted:
+                return 0
+        return forward(window, message, wparam, lparam)
+
+    # GameKeys holds the strong reference through root.destroy(). The
+    # native thunk only needs to look itself up to remove the subclass.
+    callback = ref(proc)
+    if not install(client, proc, 2, 0):
+        raise OSError("Could not install the pet's game repeat guard")
+    return proc
+
+
+def noactivate_on_hit(root, widget, matches):
+    """Let a matched widget pixel receive the click without activating Tk."""
+    if MACOS:
+        # The Aqua pet is already an override-redirect window that cannot become key.
+        return True
+    user, hwnd, _, _ = _native(root, flush=False)
+    client = widget.winfo_id()
+    screen_to_client = user.ScreenToClient
+    screen_to_client.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    screen_to_client.restype = wintypes.BOOL
+    mouse = _mouse_api()
+    proc_type, install, remove, forward = _subclass_api()
 
     @proc_type
     def proc(window, message, wparam, lparam, subclass, _):
@@ -411,9 +472,10 @@ def noactivate_on_hit(root, widget, matches):
             except Exception:
                 LOGGER.exception("Could not route mouse activation for the gift")
         elif message == 0x0082:  # WM_NCDESTROY
-            remove(window, proc, subclass)
+            remove(window, callback(), subclass)
         return forward(window, message, wparam, lparam)
 
+    callback = ref(proc)
     if not install(hwnd, proc, 1, 0):
         raise OSError("Could not install the gift's mouse activation handler")
     return proc
@@ -454,6 +516,101 @@ def show_noactivate(root):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+@lru_cache(maxsize=1)
+def _menu_compositor():
+    if os.name != "nt":
+        return None
+    try:
+        dwm = ctypes.WinDLL("dwmapi")
+        cloak = dwm.DwmSetWindowAttribute
+        cloak.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.POINTER(wintypes.BOOL), wintypes.DWORD]
+        cloak.restype = ctypes.c_long
+        draw = ctypes.WinDLL("gdi32").GdiFlush
+        draw.argtypes, draw.restype = [], wintypes.BOOL
+        present = dwm.DwmFlush
+        present.argtypes, present.restype = [], ctypes.c_long
+        return cloak, draw, present
+    except (AttributeError, OSError):
+        return None
+
+
+_menu_flush_thread = None
+
+
+def _start_menu_flush(present):
+    """Only the Tk thread starts waits. Never queue behind a stuck compositor."""
+    global _menu_flush_thread
+    if _menu_flush_thread is not None and _menu_flush_thread.is_alive():
+        return None
+    # DwmFlush can block for hundreds of ms. Pass only the native function
+    # to the worker, never the HWND, a Tk object or a bound panel method.
+    worker = Thread(name="LuluMenuPresent", target=present, daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        return None
+    _menu_flush_thread = worker
+    return worker
+
+
+def defer_window_visibility(window, *, fixed_wrapper=False, revision=None):
+    """Return a nonblocking reveal step, or None for a regular opaque window."""
+    api = _menu_compositor()
+    if api is None:
+        return None
+    cloak, draw, present = api
+    _, handle, _, _ = _native(window, flush=False)
+    client = window.winfo_id()
+
+    def set_cloaked(hidden):
+        value = wintypes.BOOL(hidden)
+        return cloak(handle, 13, ctypes.byref(value), ctypes.sizeof(value)) == 0  # DWMWA_CLOAK
+
+    if not set_cloaked(True):
+        return None
+    worker = deadline = last_revision = None
+
+    def reveal():
+        nonlocal worker, deadline, last_revision
+        if revision is not None:
+            current = revision()
+            if current != last_revision:
+                # A previous compositor flush cannot include a replacement
+                # page which was painted while the window was still masked.
+                worker = deadline = None
+                last_revision = current
+        if deadline is None:
+            # A clean Win32 update region can precede Tk's actual canvas draw.
+            # Only the drawing thread can submit its GDI batch.
+            draw()
+            deadline = monotonic()+.034  # at most two 60 Hz intervals of waiting
+        # The parent may have owned the single slot on our first attempt.
+        # Its earlier flush cannot include the child's later GDI work.
+        if worker is None and monotonic() < deadline:
+            worker = _start_menu_flush(present)
+        if (worker is None or worker.is_alive()) and monotonic() < deadline:
+            return False
+        current = _native(window, flush=False)[1]
+        if window.winfo_id() != client:
+            raise OSError("Window changed before first paint")
+        if current != handle:
+            if fixed_wrapper:
+                raise OSError("Menu window changed before first paint")
+            # Tk can recreate a transient's wrapper when its owner maps.
+            # The same Tk client is alive in a new, unmasked native window.
+            # The old HWND no longer belongs to this editor. Never reuse it.
+            return True
+        if not set_cloaked(False):
+            raise OSError("Could not reveal the window")
+        return True
+
+    return reveal
+
+
+def defer_menu_visibility(window):
+    return defer_window_visibility(window, fixed_wrapper=True)
+
+
 def repaint_overlay(window):
     """Flush layout and paint every child of an owned overlay synchronously."""
     window.update_idletasks()
@@ -466,6 +623,22 @@ def repaint_overlay(window):
     if not user.RedrawWindow(handle, None, None, 0x185):
         raise ctypes.WinError(ctypes.get_last_error())
     window.update_idletasks()
+
+
+def _layer_alpha(user, handle, opacity):
+    user.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF,
+                                               ctypes.c_ubyte, wintypes.DWORD]
+    user.SetLayeredWindowAttributes.restype = wintypes.BOOL
+    if not user.SetLayeredWindowAttributes(handle, 0, opacity, 2):  # LWA_ALPHA
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def set_card_visible(window, visible):
+    """Change only a game card's opacity. Tk's -alpha also resets NOACTIVATE."""
+    user, handle, getter, _ = _native(window, flush=False)
+    if not getter(handle, -20) & LAYERED:
+        raise OSError("Expected a layered game card")
+    _layer_alpha(user, handle, 255 if visible else 0)
 
 
 def set_passthrough(root, enabled, *, stable_layer=False):
@@ -493,13 +666,11 @@ def set_passthrough(root, enabled, *, stable_layer=False):
     if wanted & LAYERED and not style & LAYERED:
         # Tk initialized windows that already use a color key or alpha.
         # A newly layered, opaque card needs its own compositor attributes.
-        user.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF,
-                                                   ctypes.c_ubyte, wintypes.DWORD]
-        user.SetLayeredWindowAttributes.restype = wintypes.BOOL
-        if not user.SetLayeredWindowAttributes(handle, 0, 255, 2):  # LWA_ALPHA
-            error = ctypes.get_last_error()
+        try:
+            _layer_alpha(user, handle, 255)
+        except OSError:
             setter(handle, -20, style)
-            raise ctypes.WinError(error)
+            raise
     user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_int, ctypes.c_int, wintypes.UINT]
     # Retain the existing painted surface when toggling hit testing alone.

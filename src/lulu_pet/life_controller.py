@@ -19,7 +19,10 @@ PREVIEW_ERROR = "预览暂时无法显示，请点击「预览提醒」重试"
 
 
 def _countdown(seconds):
-    minutes, seconds = divmod(ceil(seconds), 60)
+    # Shifting a deadline across sleep can add a sub-microsecond residue.
+    # Match datetime precision for display only. A live timer stays above 0.
+    shown = max(1, ceil(round(seconds, 6))) if seconds > 0 else 0
+    minutes, seconds = divmod(shown, 60)
     return f"{minutes:02d}:{seconds:02d}"
 
 
@@ -31,7 +34,7 @@ def _interval_label(options, local, seconds, period, *, muted, frozen, active):
     if frozen:
         return _countdown(seconds) if active else "时段外"
     if active and seconds <= 0:
-        return "稍后提醒"
+        return "已到时间"
     due, restarted = options.interval_forecast(local, seconds, period)
     if due is None:
         return "间隔过长"
@@ -118,6 +121,10 @@ class LifeReminderController:
             elif not self.model.paused:
                 self.model.align_rest_deadline(due)
             owner.work_buddy = replace(owner.work_buddy, next_break_at=self.model.next_due("rest"))
+        # Either settings or the right-click menu can remove the last row.
+        # Settle the answers now, before another reminder can take its place.
+        if self.offering and not self.model.pending:
+            self._resolve_offer(now, interrupted=self.model.paused or self._clock_paused(now))
 
     def _advance_clock(self, now, wall, local, **flags):
         cycle = self.model.interval_cycle
@@ -129,6 +136,32 @@ class LifeReminderController:
             self._paused_rest_remaining = self.model.rest_minutes * 60
         return issued
 
+    def _awaiting_response(self):
+        return bool(self.offering and self.model.pending and self.model.presented_at is not None)
+
+    def _publish_offer(self, token):
+        publish = getattr(getattr(self.owner, "tray", None), "set_reminder_offer", None)
+        if publish is not None:
+            publish(token)
+
+    def cover_prompt(self):
+        """Hide controls, retaining only a batch that has actually been shown."""
+        if not self._awaiting_response():
+            return False
+        if self.prompt is not None and self.prompt.visible:
+            self.prompt.hide()
+        return True
+
+    def _advance_editor_clock(self, now, wall):
+        # Input can run before the first timer after expiry, midnight or
+        # the end of a work period. Honour answers before an early return
+        # or the next tick could mistake a completed batch for an interruption.
+        paused = self._clock_paused(now)
+        self._advance_clock(now, wall, self.model.local_at(wall), blocked=not self._awaiting_response(),
+                            paused=paused)
+        if self.offering and not self.model.pending:
+            self._resolve_offer(now, interrupted=paused)
+
     def tick(self, now, wall=None, local=None):
         owner = self.owner
         wall = time.time() if wall is None else wall
@@ -137,7 +170,7 @@ class LifeReminderController:
         paused = self._clock_paused(now)
         own_action = self.offering and (owner.companion.action == self.offer_action or
                                       owner.companion.action == Action.WAKE and owner.companion.wake_into == self.offer_action)
-        idle = (owner.companion.action in IDLE_PERFORMANCES or owner.companion.action == Action.NONE
+        idle = (owner.companion.action in IDLE_PERFORMANCES or owner.companion.action in {Action.NONE, Action.POUCH_INVITE}
                 or owner.companion.action == Action.SLEEP and owner.companion.sleep_until is None)
         game_active = getattr(owner, "game_busy", owner.fetch_game is not None)
         blocked = CompanionPolicy.reminder_presentation_blocked(
@@ -145,7 +178,7 @@ class LifeReminderController:
             settings_visible=owner._settings_visible(), panel_visible=self.panel_visible(),
             menu_open=owner.menu.winfo_ismapped(), rest_idle=owner.rest_session.phase == RestPhase.IDLE,
             returning=owner.return_target is not None, manual_waiting=now < self.manual_until,
-            action_available=idle or own_action)
+            action_available=idle or own_action, already_shown=self._awaiting_response())
         issued = self._advance_clock(now, wall, local, blocked=blocked, paused=paused, game_active=game_active)
         if paused or self.model.pending or self._preview_busy(now):
             self.close_preview()
@@ -156,8 +189,9 @@ class LifeReminderController:
         if issued:
             self._start_offer(issued, now)
         if self.offering and not paused and not blocked:
-            if self.offer_action is None or (owner.companion.action == self.offer_action
-                                             and now-owner.companion.started_at >= self.prepare_seconds):
+            if (self._awaiting_response() or self.offer_action is None
+                    or owner.companion.action == self.offer_action
+                    and now-owner.companion.started_at >= self.prepare_seconds):
                 self._show_prompt(now)
         if self.away and not self.away_settled and owner.companion.action == Action.NONE:
             self.away_settled = True
@@ -202,6 +236,11 @@ class LifeReminderController:
         if now >= self.model.expires_at:
             self.model.presented(now)
             return
+        # The tray can also answer part of a batch between timer ticks.
+        # Do not redraw the unanswered rows over an open menu or editor.
+        if self.owner.menu.winfo_ismapped() or self.owner._settings_visible() or self.panel_visible():
+            self.cover_prompt()
+            return
         try:
             options = self.model.options
             if self.prompt is not None and (self.prompt.standard != options.standard_window
@@ -219,7 +258,8 @@ class LifeReminderController:
                              self.owner.region.display(self.owner.display_id).work, self.model.options.private_toilet,
                              snooze_choices={kind: self.model.snooze_choices(kind, now)
                                              for kind in self.model.pending if kind in CALENDAR_KINDS})
-            self.model.presented(now)
+            if self.model.presented(now):
+                self._publish_offer(self.model.offer_token)
         except (OSError, tk.TclError) as error:
             # Keep the same pending offer and its expiry. Only a successful
             # show may start the user's response time.
@@ -231,6 +271,7 @@ class LifeReminderController:
 
     def _finish_offer(self, now, interrupted=False, after=()):
         owner = self.owner
+        self._publish_offer(None)
         if self.prompt:
             self.prompt.hide()
         if self.offering:
@@ -299,8 +340,10 @@ class LifeReminderController:
     def _dismiss_prompt(self, kinds, token):
         self._respond_many(kinds, "skip", token)
 
-    def respond_all(self, response):
-        return self._respond_many(self.model.pending, response, self.model.offer_token)
+    def respond_all(self, response, *, token=None):
+        if token is not None and not self._awaiting_response():
+            return False
+        return self._respond_many(self.model.pending, response, self.model.offer_token if token is None else token)
 
     def _respond_many(self, kinds, response, token):
         # Resolve an entire window close before repainting. A failed redraw
@@ -362,7 +405,7 @@ class LifeReminderController:
         # Closing time can fall between pointer down and release. The
         # overview already defers prompts, but its clock continues to run.
         if self.panel_visible():
-            self._advance_clock(now, wall, self.model.local_at(wall), blocked=True, paused=self._clock_paused(now))
+            self._advance_editor_clock(now, wall)
         else:
             self.recover_clock(now, wall)
         if self.model.interval_restart_pending:
@@ -377,7 +420,10 @@ class LifeReminderController:
         if kind == "rest":
             self.owner.work_buddy = replace(self.owner.work_buddy, next_break_at=self.model.next_due("rest"))
         if self.offering and not self.model.pending:
-            self._finish_offer(now, after=(Action.NOD,))
+            if self.requested_rest or self.requested_away:
+                self._resolve_offer(now)
+            else:
+                self._finish_offer(now, after=(Action.NOD,))
         self.confirmation = kind, now, undo
         self._last_record_click = kind, now + .75
         self.persist(now)
@@ -415,16 +461,16 @@ class LifeReminderController:
 
     def return_from_away(self):
         now = self._clock()
-        self.owner._show_interaction(now)
-        self.owner.companion = wake(self.owner.companion, now) if self.owner.companion.action == Action.SLEEP else begin(self.owner.companion, Action.WAVE, now)
+        self.owner._show_interaction(now, keep_return=True, paint=False)
+        self.owner.companion = self.owner._wake_or_begin(Action.WAVE, now)
+        self.owner._show_current_frame()
         self.refresh_panel(now)
 
     def open_panel(self, *, edit_rest=False):
         now = self._clock()
-        self.close_preview()
-        self.model.interrupt()
-        self._finish_offer(now)
         self.owner._open_settings("reminders")
+        if self.panel is None:
+            return
         self.panel.select_section(edit_rest=edit_rest)
         self.refresh_panel(now)
 
@@ -444,6 +490,8 @@ class LifeReminderController:
         if self.away:
             return "回来后，先点「我回来啦」再预览"
         if self.model.pending:
+            if self._awaiting_response() and self.panel_visible():
+                return "关闭设置可继续处理当前提醒，结束后即可预览"
             return "请先处理当前提醒"
         if owner.state.paused or owner.state.quiet_mode:
             return "取消暂停动作后即可预览" if owner.state.paused else "关闭安静模式后即可预览"
@@ -456,8 +504,10 @@ class LifeReminderController:
     def open_preview(self):
         now = self._clock()
         owner = self.owner
-        blocker = self._preview_blocker(now)
         visible = self.panel_visible()
+        if visible and self._awaiting_response():
+            self._advance_editor_clock(now, time.time())
+        blocker = self._preview_blocker(now)
         if visible:
             self.panel.preview_status.set(blocker)
         if blocker:
@@ -505,7 +555,7 @@ class LifeReminderController:
         self.confirmation = None
         now, wall = self._clock(), time.time()
         local = datetime.fromtimestamp(wall)
-        self._advance_clock(now, wall, local, blocked=True, paused=self._clock_paused(now))
+        self._advance_editor_clock(now, wall)
         self.model.configure(options, now)
         if (interval, minutes) != (self.owner.work_buddy.break_minutes, self.owner.rest_minutes):
             self.owner._apply_rest_settings(interval, minutes)
@@ -536,12 +586,21 @@ class LifeReminderController:
                                  else "暂停 · " + _countdown(self._paused_rest_remaining))
         for kind in CALENDAR_KINDS:
             remaining[kind] = self.model.calendar_remaining(kind, local, show_next=True)
+        awaiting = (self._awaiting_response() and not frozen and not muted and now < self.model.expires_at)
+        if awaiting:
+            # The next interval is already running, but the displayed batch
+            # can still be answered. Do not show tomorrow's meal in its place.
+            seconds = ceil(self.model.expires_at - now)
+            for kind in self.model.pending:
+                remaining[kind] = f"待处理 · 剩 {seconds} 秒"
         if self.away:
             status = "噜噜在等你回来"
         elif self.owner.state.quiet_mode or self.owner.state.paused or self.owner.hidden:
             status = "提醒已暂停"
         elif muted:
             status = "免打扰至 " + datetime.fromtimestamp(self.model.muted_until).strftime("%H:%M")
+        elif awaiting:
+            status = "关闭设置可继续处理，倒计时结束后提醒收起"
         elif not active:
             status = "当前不在提醒时段"
         elif not self.presence.value:
@@ -558,7 +617,7 @@ class LifeReminderController:
             kind, at, undone = self.confirmation
             if now-at >= 5 or not periods[kind] or not can_record or (not undone and undo_kind != kind):
                 self.confirmation = None
-            elif status in {"提醒已开启", "设置已打开，计时继续，到期后暂缓展示", "等待当前互动结束，计时继续"}:
+            elif awaiting or status in {"提醒已开启", "设置已打开，计时继续，到期后暂缓展示", "等待当前互动结束，计时继续"}:
                 name = {"water": "喝水", "toilet": "起身休息", "rest": "工作休息",
                         "look_far": "远眺", "move": "起来活动"}[kind]
                 status = f"已恢复{name}计时" if undone else f"已记录{name}"

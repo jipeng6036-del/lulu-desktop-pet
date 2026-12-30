@@ -2,8 +2,10 @@
 from pathlib import Path
 import unittest
 
-from lulu_pet.ambient_motion import AmbientMotion
-from lulu_pet.animation import SpriteAnimator
+from PIL import ImageChops
+
+from lulu_pet.ambient_motion import AmbientMotion, AmbientPose
+from lulu_pet.animation import SpriteAnimator, with_eyelids
 from lulu_pet.gesture_exit import gesture_exit
 from lulu_pet.minigames import RhythmGame
 from lulu_pet.motion_feel import LiveTouchPose
@@ -20,6 +22,51 @@ class AuditHandoffsTests(unittest.TestCase):
 
     def animator(self):
         return SpriteAnimator(self.paths, 100)
+
+    def test_closed_detail_lids_keep_the_lower_arc_without_the_white_upper_rim(self):
+        actor = self.animator()
+        for lid in range(9):
+            low = actor.clips.frame("idle-blink", lid / actor.clips.fps)
+            self.assertEqual(with_eyelids(low, low).tobytes(), low.tobytes())
+            detail = actor.clips.detail_frame(("idle-blink", lid))
+            original = detail.tobytes()
+            shown = with_eyelids(detail, detail)
+            self.assertEqual(detail.tobytes(), original)
+            self.assertEqual(shown.getchannel("A").tobytes(), detail.getchannel("A").tobytes())
+            if lid < 7:
+                self.assertEqual(shown.tobytes(), original)
+                continue
+            # Retain the last open slit at 7 and both smile arcs at 8.
+            lower = 116 if lid == 7 else 121
+            diff = ImageChops.difference(shown.convert("RGB"), detail.convert("RGB"))
+            for left, right in ((134, 156), (218, 242)):
+                with self.subTest(lid=lid, left=left):
+                    band = (left, 113, right, lower)
+                    upper = shown.crop(band)
+                    self.assertLess(upper.getchannel("B").getextrema()[1], 100)
+                    self.assertGreater(upper.getchannel("R").getextrema()[0], 220)
+                    diff.paste((0, 0, 0), band)
+            self.assertIsNone(diff.getbbox())
+
+    def test_blink_preserves_both_ear_roots_at_native_and_high_resolution(self):
+        actor = self.animator()
+        actor.use_detail = True
+        def paint(lid):
+            pose = AmbientPose(0, 0, 0, eyelid=lid)
+            image = actor.render(("idle", 0), 100+lid/30, "none", ambient=pose)
+            return image, image.info["daily_detail"]
+
+        still = paint(0)
+        for lid in range(1, 9):
+            for scale, (base, blink) in enumerate(zip(still, paint(lid)), 1):
+                with self.subTest(scale=scale, lid=lid):
+                    self.assertIsNone(ImageChops.difference(
+                        base.getchannel("A"), blink.getchannel("A")).getbbox())
+                    for rect in ((60, 43, 69, 49), (120, 43, 131, 49), (40, 128, 152, 188)):
+                        region = tuple(n*scale for n in rect)
+                        self.assertEqual(base.crop(region).tobytes(), blink.crop(region).tobytes())
+                    eyes = tuple(n*scale for n in (68, 50, 122, 65))
+                    self.assertNotEqual(base.crop(eyes).tobytes(), blink.crop(eyes).tobytes())
 
     def test_contact_releases_palm_before_incoming_menu_pose(self):
         actor = self.animator()
@@ -55,6 +102,23 @@ class AuditHandoffsTests(unittest.TestCase):
         self.assertEqual(actor.gesture_exit.segments[:4],
                          tuple(("gemini-nuzzle", i, i) for i in (51, 50, 49, 48)))
 
+    def test_finished_nuzzle_does_not_close_the_eyes_again(self):
+        actor = self.animator()
+        for exposure in (41, 42, 43, 44):
+            token = ("gemini-nuzzle", exposure*4)
+            self.assertIsNone(gesture_exit(actor.clips, "work_cuddle", token, "none", 100, None))
+
+    def test_late_nuzzle_exit_keeps_moving_forward_to_the_open_eyes(self):
+        actor = self.animator()
+        for exposure in (29, 33, 38, 40):
+            token = ("gemini-nuzzle", exposure*4+3)
+            transition = gesture_exit(actor.clips, "work_cuddle", token, "hat", 100, None)
+            cells = [first for name, first, _ in transition.segments if name == "gemini-nuzzle"]
+            self.assertEqual(cells[0], token[1])
+            self.assertEqual(cells[-1], 44*4)
+            self.assertEqual(transition.segments[-1][0], "gemini-nuzzle")
+            self.assertLessEqual(transition.duration, .55)
+            self.assertEqual(cells, sorted(cells))
     def test_invite_fruit_and_bare_handoff_cannot_share_a_render_key(self):
         actor = self.animator()
         with_orange = actor.render(("idle", 0), 100, "invite_play", 2, prop=0)

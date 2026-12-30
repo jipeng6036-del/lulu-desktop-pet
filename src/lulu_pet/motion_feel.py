@@ -1,5 +1,6 @@
 """Presentation-only motion. Window position always stays directly under the hand."""
 
+from collections import deque
 from dataclasses import dataclass, replace
 from math import exp, hypot, pi, sin
 
@@ -33,6 +34,16 @@ class LiveTouchPose:
     y: float = 0.0
     film_frame: int = -1
     film_weight: float = 0.0
+
+
+@dataclass
+class TouchRelease:
+    start: float
+    duration: float
+    pose: LiveTouchPose
+    nuzzle: bool
+    contact: LiveTouchPose
+    lead: float
 
 
 class LiveTouch:
@@ -78,14 +89,19 @@ class LiveTouch:
             self.target = (max(-4.5, min(4.5, (x - 96) * 0.025 + dx * 0.34)),
                            max(-2.4, min(3.2, 1.0 + dy * 0.24)))
 
-    def end(self, now, duration, *, nuzzle=False, lifted=False, gemini=False):
+    def end(self, now, duration, *, nuzzle=False, lifted=False, gemini=False, nuzzle_lead=0.0):
         if self.contact is None and self.outro is None:
             return
         self._interrupt_film(now)
-        self.film_take = (gemini and nuzzle and self.pose.x >= -0.12 and self.pose.relax >= 0.65
+        pose = self.pose
+        if nuzzle_lead:
+            # A long hold may have been spent waking up. Close the eyes
+            # from the last visible pose before playing the full nuzzle.
+            pose = LiveTouchPose(relax=.96, x=self.target[0], y=self.target[1])
+        self.film_take = (gemini and nuzzle and pose.x >= -0.12 and pose.relax >= 0.65
                           and self.film_handoff is None)
         self.contact = None
-        self.outro = (now, duration, self.pose, nuzzle)
+        self.outro = TouchRelease(now, duration, pose, nuzzle, self.pose, nuzzle_lead)
         self.lift_started_at = now if lifted else None
         self.velocity = (0.0, 0.0, 0.0)
 
@@ -101,7 +117,17 @@ class LiveTouch:
             self.velocity = tuple(pair[1] for pair in pairs)
             self.pose = LiveTouchPose(*(pair[0] for pair in pairs))
         elif self.outro is not None:
-            start, duration, pose, nuzzle = self.outro
+            release = self.outro
+            start, duration, pose = release.start, release.duration, release.pose
+            contact, lead = release.contact, release.lead
+            if lead and now < start + lead:
+                t = max(0., (now-start)/lead)
+                t = t*t*(3-2*t)
+                self.pose = LiveTouchPose(contact.relax + t*(pose.relax-contact.relax),
+                                          contact.x + t*(pose.x-contact.x),
+                                          contact.y + t*(pose.y-contact.y))
+                return self.pose
+            start += lead
             if now >= start + duration:
                 self.outro = None
                 self.film_take = False
@@ -111,7 +137,7 @@ class LiveTouch:
             progress = max(0.0, (now - start) / duration)
             remaining = 1 - progress * progress * (3 - 2 * progress)
             direction = -1 if pose.x < -0.12 else 1
-            if nuzzle:
+            if release.nuzzle:
                 # Mirror the cheek displacement only. The clip, feet and pouch
                 # keep their orientation as the hand changes sides.
                 track = RIGHT_NUZZLE if direction == 1 else LEFT_NUZZLE
@@ -148,8 +174,7 @@ class LiveTouch:
     def shift_clock(self, delta):
         self.last_at += delta
         if self.outro is not None:
-            start, *rest = self.outro
-            self.outro = (start + delta, *rest)
+            self.outro.start += delta
         if self.lift_started_at is not None:
             self.lift_started_at += delta
         if self.film_handoff is not None:
@@ -229,6 +254,7 @@ class MotionFeel:
         self.lift = self.lift_velocity = 0.0
         self.sway = self.sway_velocity = self.sway_target = 0.0
         self.pointer: tuple[float, float, float] | None = None
+        self._hand_path = deque()
         self.grip: tuple[float, float] | None = None
         self.position: tuple[float, float] | None = None
         self.drop_at: float | None = None
@@ -245,6 +271,7 @@ class MotionFeel:
 
     def begin_hand(self, now: float, x: float, y: float, grip: tuple[float, float]) -> None:
         self.body_release_at = None
+        self._hand_path.clear()
         self.pointer = now, x, y
         self.sway_target = 0.0
         self.grip = grip
@@ -252,13 +279,22 @@ class MotionFeel:
     def move_hand(self, now: float, x: float, y: float) -> None:
         if self.pointer is not None:
             previous_at, px, _ = self.pointer
-            dt = max(0.016, now - previous_at)
-            self.sway_target = max(-0.075, min(0.075, -(x - px) / dt * 0.0001))
+            # Keep a time span, not just the last mouse report. A faster
+            # input device gives smaller deltas for the same hand speed.
+            path = self._hand_path
+            if not path or previous_at - path[-1][0] >= .001 - 1e-9:
+                path.append((previous_at, px))
+            while len(path) > 1 and now - path[1][0] >= .016 - 1e-9:
+                path.popleft()
+            start, anchor = path[0]
+            speed = (x-anchor) / max(.016, now-start)
+            self.sway_target = max(-.075, min(.075, -speed*.0001))
         self.pointer = now, x, y
 
     def drop(self, now: float, position: tuple[float, float] | None = None) -> None:
         self.drop_at = now
         self.pointer = None
+        self._hand_path.clear()
         self.grip = None
         self.sway_target = 0.0
         if position is not None:
@@ -274,6 +310,7 @@ class MotionFeel:
         if self.pointer is not None:
             t, x, y = self.pointer
             self.pointer = t + delta, x, y
+            self._hand_path = deque((at+delta, px) for at, px in self._hand_path)
 
     def sample(self, now: float, held: bool, position: tuple[float, float], pressed: bool = False) -> MotionStyle:
         dt = max(0.0, min(0.1, now - self.last_at))

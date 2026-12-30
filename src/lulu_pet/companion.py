@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from math import atan2, exp, hypot, pi
 
+from lulu_pet.pouch_invite import DURATION as POUCH_INVITE_SECONDS
+
 
 class Action(str, Enum):
     NONE = "none"
@@ -34,11 +36,13 @@ class Action(str, Enum):
     BELLY_GUARD = "belly_guard"
     PEEK = "peek"
     NOD = "nod"
+    MIRROR_NOD = "mirror_nod"
     HAT_TILT = "hat_tilt"
     BAG_SEARCH = "bag_search"
     WRONG_ITEM = "wrong_item"
     STOW = "stow"
     INVITE_PLAY = "invite_play"
+    POUCH_INVITE = "pouch_invite"
     GREET = "greet"
     WORK_BREATHE = "work_breathe"
     WORK_NAP = "work_nap"
@@ -49,6 +53,7 @@ class Action(str, Enum):
     IDLE_DOZE = "idle_doze"
     IDLE_POUCH = "idle_pouch"
     IDLE_STRETCH = "idle_stretch"
+    IDLE_FULL_STRETCH = "idle_full_stretch"
     IDLE_CHEEK = "idle_cheek"
     BALANCE = "balance"
     CAP_GUARD = "cap_guard"
@@ -76,6 +81,7 @@ FEED_COOLDOWN = 45.0
 HABIT_INTERVAL = 35.0
 HIGHFIVE_LOWER_AT = 4.4
 WORK_CUDDLE_LEAD = 0.3
+WORK_NAP_WAKE_AT = 6.3
 TICKLE_GUARD_JOIN = 54 / 30
 BELLY_GUARD_JOIN = 9 / 30
 DURATIONS = {
@@ -88,13 +94,14 @@ DURATIONS = {
     Action.BAG: 1.6, Action.WAVE: 1.2,
     Action.TICKLE: 2.2, Action.DANCE: 10.0, Action.INVITE_DANCE: 6.0,
     Action.NUZZLE: 1.2, Action.BELLY_GUARD: 1.2, Action.PEEK: 0.9,
-    Action.NOD: 0.9, Action.HAT_TILT: 1.0, Action.BAG_SEARCH: 1.0,
+    Action.NOD: 0.9, Action.MIRROR_NOD: 0.9, Action.HAT_TILT: 1.0, Action.BAG_SEARCH: 1.0,
     Action.WRONG_ITEM: 1.2, Action.STOW: 0.8, Action.INVITE_PLAY: 6.0,
+    Action.POUCH_INVITE: POUCH_INVITE_SECONDS,
     Action.GREET: 1.2,
     Action.WORK_BREATHE: 4.0, Action.WORK_NAP: 8.0, Action.WORK_STRETCH: 3.0,
     Action.WORK_BEGIN: 2.8, Action.WORK_END: 4.2,
     Action.IDLE_LOOK: 2.65, Action.IDLE_DOZE: 2.9, Action.IDLE_POUCH: 2.15,
-    Action.IDLE_STRETCH: 2.15, Action.IDLE_CHEEK: 1.45,
+    Action.IDLE_STRETCH: 2.15, Action.IDLE_FULL_STRETCH: 3., Action.IDLE_CHEEK: 1.45,
     Action.BALANCE: 3.0, Action.CAP_GUARD: 1.2,
     Action.BREAK_STRETCH: 3.0,
     Action.REST_OFFER: 17.4, Action.REST_CLOSE: 0.9,
@@ -116,12 +123,14 @@ BACKGROUND_ACTIONS = {Action.HAT_TILT, Action.BAG_SEARCH, Action.WRONG_ITEM, Act
 BACKGROUND_ACTIONS |= {Action.WORK_BREATHE, Action.WORK_NAP, Action.WORK_STRETCH}
 WORK_ACTIONS = {Action.WORK_BEGIN, Action.WORK_END, Action.WORK_BREATHE, Action.WORK_NAP, Action.WORK_STRETCH}
 BACKGROUND_ACTIONS |= WORK_ACTIONS
-IDLE_PERFORMANCES = frozenset({Action.IDLE_LOOK, Action.IDLE_DOZE, Action.IDLE_POUCH,
-                              Action.IDLE_STRETCH, Action.IDLE_CHEEK})
+IDLE_PAW_ACTIONS = frozenset({Action.IDLE_STRETCH, Action.IDLE_FULL_STRETCH, Action.IDLE_CHEEK})
+IDLE_PERFORMANCES = IDLE_PAW_ACTIONS | {Action.IDLE_LOOK, Action.IDLE_DOZE, Action.IDLE_POUCH}
 BACKGROUND_ACTIONS |= IDLE_PERFORMANCES
 BACKGROUND_ACTIONS.add(Action.BALANCE)
 BACKGROUND_ACTIONS.add(Action.BREAK_STRETCH)
 BACKGROUND_ACTIONS.add(Action.INVITE_DANCE)
+BACKGROUND_ACTIONS.add(Action.MIRROR_NOD)
+BACKGROUND_ACTIONS.add(Action.POUCH_INVITE)
 CUP_STORY_ACTIONS = {Action.CUP_ENTER, Action.CUP_STEADY, Action.CUP_WAIT}
 BACKGROUND_ACTIONS |= CUP_STORY_ACTIONS
 DEFAULT_ENDINGS = {
@@ -228,6 +237,9 @@ class Companion:
     brush_exit_duration: float = DURATIONS[Action.BRUSH_EXIT]
     peek_from_belly: bool = False
     release_duration: float = DURATIONS[Action.RELEASE]
+    # WATER_THANKS and REST_CLOSE are also used by actual reminders.
+    cup_outro: bool = False
+    wake_touch_at: float | None = None
 
     @property
     def meal_in_progress(self) -> bool:
@@ -238,9 +250,10 @@ class Companion:
         return cls(started_at=now, next_habit_at=now + HABIT_INTERVAL, next_story_at=now + STORY_IDLE_DELAY)
 
 
-def begin(state: Companion, action: Action, now: float, after: tuple[Action, ...] | None = None) -> Companion:
-    return replace(state, action=action, started_at=now, touching_head=False,
-                   sleep_until=None, wake_into=Action.NONE, wake_duration=DURATIONS[Action.WAKE],
+def begin(state: Companion, action: Action, now: float, after: tuple[Action, ...] | None = None,
+          *, cup_outro: bool = False) -> Companion:
+    return replace(state, action=action, started_at=now, touching_head=False, cup_outro=cup_outro,
+                   sleep_until=None, wake_into=Action.NONE, wake_duration=DURATIONS[Action.WAKE], wake_touch_at=None,
                    release_duration=DURATIONS[Action.RELEASE],
                    after=DEFAULT_ENDINGS.get(action, ()) if after is None else after,
                    tickle_requests=1 if action == Action.TICKLE else 0,
@@ -255,10 +268,11 @@ def wake(state: Companion, now: float, into: Action = Action.NONE) -> Companion:
 def touch_head(state: Companion, now: float, held: bool = True) -> Companion:
     if state.meal_in_progress:
         return state
-    if state.action == Action.WAKE:
-        return replace(state, wake_into=Action.PET, touching_head=held)
-    if state.action == Action.SLEEP:
-        return replace(wake(state, now, Action.PET), touching_head=held)
+    if state.action in {Action.WAKE, Action.SLEEP}:
+        if state.action == Action.SLEEP:
+            state = wake(state, now)
+        return replace(state, wake_into=Action.PET, touching_head=held, strokes=0,
+                       last_stroke_at=now, wake_touch_at=now if held else None)
     clicks = tuple(t for t in state.head_clicks if now - t <= 1.1) + (now,)
     if len(clicks) >= 3:
         if state.action == Action.PROTECT:
@@ -294,16 +308,17 @@ def release_head(state: Companion, now: float, *, work_mode: bool = False,
         clicks = state.head_clicks
         if clicks and clicks[-1] == cancelled_press_at:
             clicks = clicks[:-1]
-        state = replace(state, touching_head=False, head_clicks=clicks, strokes=0)
+        state = replace(state, touching_head=False, head_clicks=clicks, strokes=0, wake_touch_at=None)
         if state.action == Action.WAKE and state.wake_into == Action.PET:
             return replace(state, wake_into=Action.NONE)
         return begin(state, Action.RELEASE, now) if state.action == Action.PET else state
     if state.action == Action.WAKE:
         next_action = Action.RELEASE if state.wake_into == Action.PET else state.wake_into
-        return replace(state, touching_head=False, wake_into=next_action)
+        return replace(state, touching_head=False, wake_into=next_action, wake_touch_at=None)
     if state.action != Action.PET:
         return replace(state, touching_head=False)
-    held_for = now - state.started_at
+    # The touch can begin before the visible PET pose, during the wake film.
+    held_for = now - (state.wake_touch_at if state.wake_touch_at is not None else state.started_at)
     comfortable = state.strokes >= 2 or held_for >= 1.5
     if work_mode and held_for < 0:
         # A re-touch released while the previous pose is still unwinding.
@@ -392,10 +407,20 @@ def preferred_invitation(favorite: str) -> Action:
             "dance": Action.INVITE_DANCE, "work": Action.WORK_BREATHE}.get(favorite, Action.NUZZLE)
 
 
-def meet_palm(state: Companion, now: float, x: float, y: float) -> Companion:
-    if state.action == Action.HIGHFIVE and 0.4 <= now - state.started_at < HIGHFIVE_LOWER_AT:
-        if 0.15 <= x <= 0.41 and 0.28 <= y <= 0.57:
-            return begin(state, Action.CONTACT, now)
+def on_raised_palm(x: float, y: float) -> bool:
+    # Allow the fingers to sway between the entrance and the side glance,
+    # without including the eye and cheek behind the hand.
+    return ((x*192 - 51.5)/15)**2 + ((y*208 - 91)/19)**2 <= 1
+
+
+def waiting_for_palm(state: Companion, now: float) -> bool:
+    return state.action == Action.HIGHFIVE and 0.4 <= now - state.started_at < HIGHFIVE_LOWER_AT
+
+
+def meet_palm(state: Companion, now: float, x: float, y: float, *, held_palm: bool = False) -> Companion:
+    ready = state.action == Action.HIGHFIVE if held_palm else waiting_for_palm(state, now)
+    if ready and on_raised_palm(x, y):
+        return begin(state, Action.CONTACT, now)
     return state
 
 
@@ -429,7 +454,8 @@ def advance(state: Companion, now: float) -> Companion:
         if state.wake_into == Action.FEED:
             return feed(begin(state, Action.NONE, now), now)
         if state.wake_into == Action.PET:
-            return replace(begin(state, Action.PET, now), touching_head=state.touching_head)
+            return replace(begin(state, Action.PET, now), touching_head=state.touching_head,
+                           wake_touch_at=state.wake_touch_at)
         if state.wake_into != Action.NONE:
             return begin(state, state.wake_into, now)
         return begin(state, Action.WAVE, now)
@@ -442,7 +468,8 @@ def advance(state: Companion, now: float) -> Companion:
         return advance(begin(state, Action.BELLY_GUARD, joined_at), now)
     if state.after:
         ended_at = state.started_at + duration
-        following = begin(state, state.after[0], ended_at, state.after[1:])
+        closing_cup = state.after[0] == Action.REST_CLOSE and (state.action == Action.CUP_WAIT or state.cup_outro)
+        following = begin(state, state.after[0], ended_at, state.after[1:], cup_outro=closing_cup)
         return advance(following, now)
     return begin(state, Action.NONE, now)
 
@@ -497,7 +524,7 @@ def pose_for(state: Companion, now: float) -> Pose | None:
                         Action.WATER_OFFER, Action.TOILET_OFFER, Action.LOOK_FAR_OFFER,
                         Action.WATER_THANKS, Action.WATER_SIP,
                         Action.CUP_ENTER, Action.CUP_STEADY, Action.CUP_WAIT, Action.GIFT_INVITE,
-                        Action.WORK_BEGIN, Action.WORK_END}:
+                        Action.WORK_BEGIN, Action.WORK_END, Action.POUCH_INVITE}:
         return Pose("idle", 0)
     age = max(0.0, now - state.started_at)
     action = state.action
@@ -557,7 +584,7 @@ def pose_for(state: Companion, now: float) -> Pose | None:
     if action == Action.PROUD_ORANGE:
         return Pose("petting", 2) if 0.2 <= age < 0.8 else Pose("idle", 0)
     social = {Action.NUZZLE: 1, Action.BELLY_GUARD: 2, Action.PEEK: 3,
-              Action.NOD: 5, Action.HAT_TILT: 6, Action.GREET: 7}
+              Action.NOD: 5, Action.MIRROR_NOD: 5, Action.HAT_TILT: 6, Action.GREET: 7}
     if action in social:
         return Pose("social", social[action])
     if action in {Action.INVITE_PLAY, Action.WRONG_ITEM}:

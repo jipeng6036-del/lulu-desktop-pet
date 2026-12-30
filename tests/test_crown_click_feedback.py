@@ -1,14 +1,64 @@
+from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
 import test_desktop_window_v3 as desktop_tests
-from lulu_pet.companion import Action
+from lulu_pet.companion import Action, begin
+from lulu_pet.movement import Point
+from lulu_pet.pet_state import PetMood
 
 
 class CrownClickFeedbackTests(unittest.TestCase):
     setUp=desktop_tests.DesktopWindowV3Tests.setUp
     tearDown=desktop_tests.DesktopWindowV3Tests.tearDown
     event=desktop_tests.DesktopWindowV3Tests.event
+
+    def idle_at(self, now):
+        w = self.window
+        w.state = replace(w.state, mood=PetMood.IDLE, last_interaction_at=now)
+        w.companion = begin(w.companion, Action.NONE, now)
+        w._show_current_frame()
+
+    def test_the_yellow_forehead_under_the_orange_can_be_stroked(self):
+        w = self.window
+        with patch("time.monotonic", new=lambda: 100.):
+            self.idle_at(100.)
+            self.assertGreater(w.last_actor_pose.getpixel((96, 46))[1], 195)
+            brow = self.event(96, 46)
+            with patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(brow.x_root, brow.y_root)):
+                w._tick_motion()
+            self.assertIsNone(w.crown_hover_at)
+            w._on_press(brow)
+            self.assertEqual(w.companion.action, Action.PET)
+            w._on_release(brow)
+
+    def test_hover_and_click_both_follow_the_visible_orange(self):
+        w = self.window
+        with patch("time.monotonic", new=lambda: 100.):
+            self.idle_at(100.)
+            fruit = self.event(96, 36)
+            with patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(fruit.x_root, fruit.y_root)):
+                w._tick_motion()
+            self.assertEqual(w.crown_hover_at, 100.)
+            w._on_press(fruit)
+            w._on_release(fruit)
+            self.assertEqual(w.companion.action, Action.CAP_GUARD)
+
+    def test_lowest_visible_nose_pixel_still_belongs_to_the_lowered_face(self):
+        w = self.window
+        with patch("time.monotonic", new=lambda: 100.):
+            self.idle_at(100.)
+            w.ambient_motion.look(100., 96, 190, "normal", allowed=True, crown=False)
+            w.ambient_motion.head_y = 4.8
+            w._show_current_frame()
+            nose = w.last_actor_pose
+            bottom, x = max((y, x) for y in range(85, 110) for x in range(84, 108)
+                            if nose.getpixel((x, y))[0] < 115)
+            self.assertGreater(bottom, 100)
+            event = self.event(x, bottom)
+            w._on_press(event)
+            w._on_release(event)
+            self.assertEqual(w.companion.action, Action.BOOP)
 
     def tap_visible_fruit(self, now):
         pet=self.window

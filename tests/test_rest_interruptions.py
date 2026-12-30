@@ -8,13 +8,14 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import test_desktop_window_v3 as desktop
-from lulu_pet.companion import Action, advance, sleep
+from lulu_pet.companion import Action, advance, begin, sleep
 from lulu_pet.life_reminders import ReminderScheduler
 from lulu_pet.movement import Point
 from lulu_pet.pet_state import PetMood
 from lulu_pet.preferences import load_preferences
 from lulu_pet.rest_session import RestPhase
 from lulu_pet.session_presence import SessionPresence
+from window_test_support import fail_call
 
 
 class RestInterruptionTests(TestCase):
@@ -25,9 +26,7 @@ class RestInterruptionTests(TestCase):
         w = self.window
         w.life.presence = SessionPresence(lambda: True)
         self.now = w.life.model.last_tick + 1
-        clock = patch("time.monotonic", side_effect=lambda: self.now)
-        clock.start()
-        self.addCleanup(clock.stop)
+        self.enterContext(patch("time.monotonic", new=lambda: self.now))
         w.state = replace(w.state, work_mode=True)
         w.break_var.set(50)
         w._change_break_interval()
@@ -42,10 +41,37 @@ class RestInterruptionTests(TestCase):
         self.window.paused_var.set(paused)
         self.window._toggle_paused()
 
+    def dismiss_frozen_offer(self, elapsed, pause_reminders):
+        w = self.window
+        self.assertTrue(w.rest_session.invite(self.now))
+        w.companion = begin(w.companion, Action.REST_OFFER, self.now)
+        self.now += elapsed
+        w._show_current_frame()
+        self.global_pause(True)
+        self.assertEqual(w.companion.action, Action.REST_OFFER)
+        self.now += 30
+        if pause_reminders:
+            self.local(True)
+        else:
+            w.break_var.set(0)
+            w._change_break_interval()
+        self.assertTrue(w.state.paused)
+        self.assertLessEqual(w.companion.started_at, w.paused_at)
+        self.now += .1
+        self.global_pause(False)
+        self.assertLessEqual(w.companion.started_at, self.now+.01)
+        self.assertLess(w.animator.exit_finishes_at, self.now+2)
+
+    def test_turning_off_reminders_during_global_pause_keeps_the_frozen_cup_clock(self):
+        self.dismiss_frozen_offer(.35, False)
+
+    def test_suspending_a_visible_offer_under_global_pause_cannot_double_shift_it(self):
+        self.dismiss_frozen_offer(2, True)
+
     def prepare_clock(self, local, *, schedule=False):
         w = self.window
         anchor = local.timestamp() - self.now
-        self.enterContext(patch("time.time", side_effect=lambda: anchor + self.now))
+        self.enterContext(patch("time.time", new=lambda: anchor + self.now))
         w.life.model.configure(replace(w.life.model.options, schedule_enabled=schedule,
                                        toilet_enabled=False, water_enabled=False), self.now)
         w.life.tick(self.now)
@@ -76,7 +102,7 @@ class RestInterruptionTests(TestCase):
     def prepare_night(self):
         w = self.window
         self.wall = datetime(2026, 12, 25, 23, 58, 30).timestamp()
-        self.enterContext(patch("time.time", side_effect=lambda: self.wall))
+        self.enterContext(patch("time.time", new=lambda: self.wall))
         self.use_temp_preferences()
         options = replace(w.life.model.options, water_minutes=5, schedule_enabled=True, weekdays_only=True,
                           start_minute=1320, end_minute=360, toilet_enabled=False)
@@ -227,7 +253,7 @@ class RestInterruptionTests(TestCase):
         self.root.update()
         panel = life.panel
         panel.water_minutes.set("37")
-        with (patch("lulu_pet.pet_window.save_preferences", side_effect=PermissionError("busy")),
+        with (patch("lulu_pet.pet_window.save_preferences", new=fail_call(PermissionError, "busy")),
               self.assertLogs("lulu_pet.pet_window", level="WARNING")):
             panel.done_buttons["rest"].invoke()
         self.now += 1
@@ -318,6 +344,34 @@ class RestInterruptionTests(TestCase):
         self.assertFalse(life.respond("rest", "done", token))
         self.assertEqual(life.model.remaining("rest", self.now), 3000)
         self.assertEqual(self.window.rest_session.phase, RestPhase.IDLE)
+
+    def test_disabling_a_presented_work_break_keeps_the_coincident_meal(self):
+        life = self.prepare_night()
+        life.model.configure(replace(life.model.options, meal_enabled=True, meal_minute=1439, meal_days=(4,)),
+                             self.now)
+        life.model.align_rest_deadline(self.now+80)
+        self.now += 30
+        self.wall += 30
+        life.model.advance(self.now, self.wall, datetime.fromtimestamp(self.wall), blocked=True)
+        for seconds in (50, 6):
+            self.now += seconds
+            self.wall += seconds
+            life.tick(self.now)
+        self.assertEqual(life.model.pending, ("rest", "meal"))
+        self.assertTrue(life.prompt.visible)
+        end = life.model.expires_at
+        life.open_panel(edit_rest=True)
+        life.apply_options(life.model.options, 0, self.window.rest_minutes)
+        self.now += .1
+        self.wall += .1
+        life.tick(self.now)
+        self.window.settings_window.close()
+        self.now += .1
+        self.wall += .1
+        life.tick(self.now)
+        self.assertEqual(life.model.pending, ("meal",))
+        self.assertTrue(life.prompt.visible)
+        self.assertEqual(life.model.expires_at, end)
 
     def test_midnight_reply_keeps_the_night_shift_break_but_retires_yesterdays_meal(self):
         life = self.prepare_night()
@@ -439,7 +493,7 @@ class RestInterruptionTests(TestCase):
         label = self.prepare_clock(datetime(2026, 12, 28, 17, 59, 30), schedule=True)
         self.now += 11
         w.life.tick(self.now)
-        self.assertEqual(label.get(), "稍后提醒")
+        self.assertEqual(label.get(), "已到时间")
         self.global_pause(True)
         self.assertEqual(label.get(), "00:00")
         self.now += 20
@@ -471,6 +525,112 @@ class RestInterruptionTests(TestCase):
         self.assertIsNone(w.nest_phase)
         self.assertIsNone(w.return_target)
         self.assertNotEqual(w.companion.action, Action.SLEEP)
+
+    def test_escape_during_a_rest_trip_ends_the_break_and_brings_lulu_home(self):
+        w = self.window
+        home = w.home_position
+        self.begin_walk()
+        for _ in range(8):
+            self.now += .05
+            w._advance_motion()
+            self.root.after_cancel(w.motion_job)
+            self.root.update_idletasks()
+        self.assertNotEqual(w.root.winfo_x(), home.x)
+        self.assertTrue(w.rest_window.visible)
+        with patch.object(w, "close") as close:
+            w._on_escape(None)
+            close.assert_not_called()
+        self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+        self.assertFalse(w.nap_after_return)
+        self.assertEqual(w.nest_phase, "returning")
+        self.assertEqual(w.return_target, home)
+        self.assertFalse(w.rest_window.visible)
+
+    def test_one_escape_press_ends_a_visible_break_without_quitting_even_when_held(self):
+        w = self.window
+        w._start_rest_now()
+        self.root.focus_force()
+        self.root.update()
+        self.assertTrue(w.rest_window.visible)
+        with patch.object(w, "close") as close:
+            for _ in range(3):
+                self.root.event_generate("<KeyPress-Escape>")
+                self.root.update()
+            close.assert_not_called()
+            self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+            self.assertFalse(w.rest_window.visible)
+            self.root.event_generate("<KeyRelease-Escape>")
+            self.root.event_generate("<KeyPress-Escape>")
+            self.root.event_generate("<KeyRelease-Escape>")
+            close.assert_called_once_with()
+
+    def test_escape_ends_a_locally_paused_break_and_restarts_the_work_timer(self):
+        w = self.window
+        w._start_rest_now()
+        self.now += 8
+        w._on_rest_choice("pause")
+        self.assertTrue(w.rest_pause_var.get())
+        self.now += 30
+        with patch.object(w, "close") as close:
+            w._on_escape(None)
+            close.assert_not_called()
+        self.assertFalse(w.rest_pause_var.get())
+        self.assertIsNone(w.rest_session.suspended_at)
+        self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+        self.assertEqual(w.life.model.next_due("rest"), self.now+3000)
+
+    def test_escape_on_a_paused_movement_break_does_not_resume_a_paused_work_reminder(self):
+        w = self.window
+        self.local(True)
+        w._start_rest_now(work_break=False)
+        w._on_rest_choice("pause")
+        with patch.object(w, "close") as close:
+            w._on_escape(None)
+            close.assert_not_called()
+        self.assertTrue(w.rest_pause_var.get())
+        self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+        self.assertIsNone(w.life.model.next_due("rest"))
+
+    def test_escape_cancels_the_cup_or_gift_before_ending_a_suspended_break(self):
+        w = self.window
+        w._start_rest_now()
+        w._on_rest_choice("pause")
+        remaining = w.rest_session.remaining(self.now)
+        for start, expected in ((w._start_cup_story, Action.CUP_ENTER),
+                                (w._start_gift_story, Action.GIFT_INVITE)):
+            start()
+            self.assertEqual(w.companion.action, expected)
+            self.assertTrue(w.rest_window.visible)
+            self.now += .2
+            with patch.object(w, "close") as close:
+                w._on_escape(None)
+                close.assert_not_called()
+            self.assertEqual(w.companion.action, Action.NONE)
+            self.assertFalse(w.story_manual)
+            self.assertTrue(w.rest_pause_var.get())
+            self.assertEqual(w.rest_session.phase, RestPhase.RESTING)
+            self.assertEqual(w.rest_session.remaining(self.now), remaining)
+        w._on_escape(None)
+        self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+        self.assertFalse(w.rest_pause_var.get())
+
+    def test_escape_retires_a_gift_queued_during_wake_but_keeps_the_countdown(self):
+        w = self.window
+        w._start_rest_now()
+        self.tick_state(4)
+        self.assertEqual(w.companion.action, Action.SLEEP)
+        deadline = w.rest_session.rest_until
+        w._start_gift_story()
+        self.assertEqual(w.companion.action, Action.WAKE)
+        self.assertEqual(w.companion.wake_into, Action.GIFT_INVITE)
+        with patch.object(w, "close") as close:
+            w._on_escape(None)
+            close.assert_not_called()
+        self.assertEqual(w.companion.wake_into, Action.NONE)
+        self.assertEqual(w.rest_session.rest_until, deadline)
+        self.assertTrue(w.rest_window.visible)
+        self.tick_state(4)
+        self.assertIsNone(w.fetch_game)
 
     def test_expiry_during_walk_turns_back_towards_home(self):
         w = self.window
@@ -668,7 +828,7 @@ class RestInterruptionTests(TestCase):
         w.life.refresh_panel(self.now)
         self.assertTrue(w.life.panel.remaining["rest"].get().startswith("00:01"))
         w.life.refresh_panel(self.now+.4)
-        self.assertEqual(w.life.panel.remaining["rest"].get(), "稍后提醒")
+        self.assertEqual(w.life.panel.remaining["rest"].get(), "已到时间")
 
     def test_pausing_a_finished_break_never_blocks_other_reminders(self):
         w = self.window

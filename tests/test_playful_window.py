@@ -13,6 +13,7 @@ from lulu_pet.pet_state import PetMood
 from lulu_pet.pet_window import PetWindow
 from lulu_pet.movement import Point
 from lulu_pet.preferences import Preferences, load_preferences, save_preferences
+from window_test_support import capture_callback_errors
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets" / "lulu"
@@ -22,8 +23,7 @@ class PlayfulWindowTests(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
         self.root.withdraw()
-        self.errors = []
-        self.root.report_callback_exception = lambda *error: self.errors.append(error)
+        self.errors = capture_callback_errors(self.root)
         self.window = PetWindow(self.root, ASSETS)
         self.root.update_idletasks()
 

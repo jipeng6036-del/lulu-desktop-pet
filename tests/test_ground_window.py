@@ -1,5 +1,8 @@
 from dataclasses import replace
+import ctypes
+from ctypes import wintypes
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -9,6 +12,7 @@ from unittest.mock import patch
 
 import test_desktop_window_v3 as desktop_tests
 from lulu_pet.companion import Action, begin
+from lulu_pet.fetch_game import FetchPhase
 from lulu_pet.ground_game import GroundPhase
 from lulu_pet.ground_geometry import ground_anchor, cushion_origin
 from lulu_pet.movement import Point
@@ -35,6 +39,133 @@ class GroundWindowTests(unittest.TestCase):
                 return at
         self.fail(f"Pass did not stop for input, phase was {game.phase}")
 
+    def send_pet_key(self, vk, *, repeat=False, release=False, extended=False):
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        frame = wintypes.HWND(self.root.winfo_id())
+        pid = wintypes.DWORD()
+        user.GetWindowThreadProcessId(frame, ctypes.byref(pid))
+        self.assertEqual(pid.value, os.getpid())
+        flags = 1 | (user.MapVirtualKeyW(vk, 0) << 16)
+        if extended:
+            flags |= 1 << 24
+        if release or repeat:
+            flags |= 1 << 30
+        if release:
+            flags |= 1 << 31
+        self.assertTrue(user.PostMessageW(frame, 0x101 if release else 0x100, vk, flags))
+        self.root.update()
+
+    @unittest.skipUnless(os.name == "nt", "Windows native repeat flag")
+    def test_native_return_guards_do_not_release_the_other_enter_key(self):
+        w = self.window
+        w.label.focus_force()
+        self.root.update()
+        actions = []
+        with patch.object(w.game_keys, "command", new=lambda key: actions.append(key) or True):
+            for keypad in (False, True):
+                with self.subTest(keypad=keypad):
+                    actions.clear()
+                    w.game_keys.begin_game()
+                    self.send_pet_key(13, extended=not keypad, release=True)
+                    self.send_pet_key(13, extended=keypad, repeat=True)
+                    self.assertEqual(actions, [])
+                    self.send_pet_key(13, extended=keypad)
+                    self.send_pet_key(13, extended=not keypad)
+                    self.assertEqual(actions, ["Return", "Return"])
+                    self.send_pet_key(13, extended=not keypad, release=True)
+                    self.send_pet_key(13, extended=keypad, repeat=True)
+                    self.assertEqual(len(actions), 2)
+                    self.send_pet_key(13, extended=keypad, release=True)
+                    self.send_pet_key(13, extended=keypad)
+                    self.send_pet_key(13, extended=keypad, release=True)
+                    self.assertEqual(len(actions), 3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows native repeat flag")
+    def test_menu_confirmation_does_not_launch_the_first_orange_on_repeat(self):
+        w = self.window
+        now = 100.
+        with patch("time.monotonic", side_effect=lambda: now):
+            w.label.focus_force()
+            self.root.update()
+            w._menu_shortcut(None)
+            for key in ("Down", "Right", "space"):
+                w.menu._key(SimpleNamespace(keysym=key))
+                self.root.update()
+            game = w.fetch_game
+            self.assertTrue(w.game_keys.focused())
+            self.assertEqual(game.mode, "fetch")
+            now += 1.3
+            w._advance_fetch(now, 1/30)
+            self.assertEqual(game.phase, FetchPhase.READY)
+            self.send_pet_key(32, repeat=True)
+            self.assertEqual(game.phase, FetchPhase.READY)
+            self.send_pet_key(32, release=True)
+            self.send_pet_key(32)
+            self.assertEqual(game.phase, FetchPhase.FLIGHT)
+            self.send_pet_key(32, release=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows native repeat flag")
+    def test_pass_ignores_a_held_space_repeat_across_focus_changes(self):
+        w = self.window
+        other = tk.Toplevel(self.root)
+        field = tk.Entry(other)
+        field.pack()
+        now = 100.
+        with patch("time.monotonic", side_effect=lambda: now):
+            w._start_fetch("pass")
+            game = w.fetch_game
+            w.label.focus_force()
+            self.root.update()
+            self.send_pet_key(32)
+            self.assertIn("space", w.game_keys.held)
+            field.focus_force()
+            self.root.update()
+            self.assertFalse(w.game_keys.focused())
+            now = self.wait_for_pass(game, now)
+            w.label.focus_force()
+            self.root.update()
+            self.send_pet_key(32, repeat=True)
+            self.assertEqual(game.phase, GroundPhase.WAIT)
+            self.send_pet_key(32, release=True)
+            self.send_pet_key(32)
+            self.assertEqual(game.phase, GroundPhase.BACK)
+            self.send_pet_key(32, release=True)
+        other.destroy()
+
+    @unittest.skipUnless(os.name == "nt", "Windows native repeat flag")
+    def test_released_elsewhere_allows_fresh_actions_and_arrows_still_repeat(self):
+        w = self.window
+        editor = tk.Toplevel(self.root)
+        field = tk.Entry(editor)
+        field.pack()
+        actions = []
+        with patch.object(w.game_keys, "command", side_effect=lambda key: actions.append(key) or True):
+            for key, code in (("space", 32), ("Return", 13)):
+                w.label.focus_force()
+                self.root.update()
+                actions.clear()
+                self.send_pet_key(code)
+                field.focus_force()
+                self.root.update()
+                field.event_generate("<KeyPress-space>")
+                field.event_generate("<KeyRelease-space>")
+                self.assertEqual(actions, [key])
+                w.label.focus_force()
+                self.root.update()
+                self.send_pet_key(code, repeat=True)
+                self.assertEqual(actions, [key])
+                self.send_pet_key(code)
+                self.assertEqual(actions, [key, key])
+                self.send_pet_key(code, release=True)
+            actions.clear()
+            self.send_pet_key(37)
+            self.send_pet_key(37, repeat=True)
+            self.send_pet_key(37, release=True)
+            self.assertEqual(actions, ["Left", "Left"])
+        self.assertEqual(field.get(), "  ")
+        editor.destroy()
+
     def test_space_returns_each_pass_once_and_early_holds_do_not_play_the_next_round(self):
         w = self.window
         now = 100
@@ -54,6 +185,11 @@ class GroundWindowTests(unittest.TestCase):
                 w.label.event_generate("<KeyRelease-space>")
                 w.label.event_generate("<Control-space>")
                 self.assertEqual(game.phase, GroundPhase.WAIT)
+                # Releasing Ctrl leaves Space physically down. Only the
+                # next independent Space press may send the orange back.
+                w.label.event_generate("<KeyPress-space>")
+                self.assertEqual(game.phase, GroundPhase.WAIT)
+                w.label.event_generate("<KeyRelease-space>")
                 w.label.event_generate("<KeyPress-space>")
                 self.assertEqual(game.phase, GroundPhase.BACK)
                 self.assertIsNone(w.game_card)

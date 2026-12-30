@@ -61,6 +61,39 @@ class MotionFeelTests(unittest.TestCase):
         feel.drop(17 / 30, (0, 0))
         self.assertIsNone(feel.sample(17 / 30, False, (0, 0)).grip)
 
+    def test_the_same_hand_path_sways_equally_at_different_input_rates(self):
+        def drag(step):
+            feel = MotionFeel(0)
+            feel.begin_hand(0., 0., 0., (112, 151))
+            poses = []
+            for ms in range(step, 769, step):
+                x = min(ms, 768-ms) / 2
+                feel.move_hand(ms/1000, x, 0)
+                if ms % 32 == 0:
+                    poses.append(feel.sample(ms/1000, True, (x, 0)).sway)
+            return poses
+
+        reference = drag(16)
+        self.assertLess(reference[11], -.04)
+        self.assertGreater(reference[-1], .04)
+        for step in (1, 2, 4, 8, 32):
+            with self.subTest(interval_ms=step):
+                errors = [abs(x-y) for x, y in zip(reference, drag(step))]
+                self.assertLess(max(errors), .003)
+
+    def test_sway_respects_clock_shifts_and_never_carries_a_stale_grip(self):
+        feel = MotionFeel(0)
+        feel.begin_hand(0, 0, 0, (112, 151))
+        for i in range(1, 13):
+            feel.move_hand(i/1000, i/2, 0)
+        feel.shift_clock(80)
+        feel.move_hand(80.016, 8, 0)
+        self.assertAlmostEqual(feel.sway_target, -.05)
+        feel.drop(80.02)
+        feel.begin_hand(80.021, 210, 0, (91, 80))
+        feel.move_hand(80.025, 210, 0)
+        self.assertEqual(feel.sway_target, 0)
+
     def test_release_has_a_bounded_landing_and_then_becomes_still(self):
         feel = MotionFeel(0)
         for tick in range(30):

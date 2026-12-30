@@ -1,7 +1,7 @@
 """Opt-in bounded body tosses using the existing Pymunk fixed-step engine."""
 
 from collections import deque
-from math import hypot, tanh
+from math import hypot, sqrt, tanh
 
 import pymunk
 
@@ -10,27 +10,116 @@ from lulu_pet.movement import Point
 
 
 class PointerTrail:
+    MIN_SECONDS = .025
+    MIN_SPEED = 500
+    EDGE_REST_SECONDS = .06
+
     def __init__(self):
-        self.samples=deque(maxlen=32)
-        self.last_moved=float("-inf")
+        self.samples = deque(maxlen=128)
+        self.last_moved = float("-inf")
+        self.last_hold = None
 
-    def add(self,now,point):
-        if self.samples and hypot(point.x-self.samples[-1][1].x,point.y-self.samples[-1][1].y)>=1:
-            self.last_moved=now
-        self.samples.append((now,point))
-        while self.samples and now-self.samples[0][0]>0.2:self.samples.popleft()
+    def add(self, now, point):
+        if self.samples and hypot(point.x-self.samples[-1][1].x, point.y-self.samples[-1][1].y) >= 1:
+            self.last_moved = now
+        # Keep the newest sample and at least 160 ms of history even for
+        # high polling rates. This never delays the actual HWND movement.
+        if len(self.samples) > 1 and self.samples[-1][0] - self.samples[-2][0] < .002 - 1e-9:
+            self.samples.pop()
+        self.samples.append((now, point))
+        while self.samples and now-self.samples[0][0] > .2:
+            self.samples.popleft()
 
-    def release(self,now,scale):
-        points=[(t,p) for t,p in self.samples if now-t<=0.16]
-        if len(points)<2 or now-self.last_moved>0.13:return None
-        elapsed=points[-1][0]-points[0][0]
-        if elapsed<0.025:return None
-        vx=(points[-1][1].x-points[0][1].x)/elapsed
-        vy=(points[-1][1].y-points[0][1].y)/elapsed
-        speed=hypot(vx,vy)
-        if speed<500*scale:return None
-        capped=1200*scale*tanh(speed/(1200*scale))
-        return vx/speed*capped,vy/speed*capped
+    def hold(self, now, distance):
+        """Move the launch time forward until the window actually lifts."""
+        if self.samples:
+            # There is only the press origin before the first lifted sample.
+            # Counting a stream of stationary events would dilute a fast flick.
+            self.samples[-1] = now, self.samples[-1][1]
+            self.last_hold = now, distance
+
+    def _resting_at_edge(self, points, axis, limits, scale):
+        released, end = points[-1]
+        value = getattr(end, axis)
+        edge = min(limits, key=lambda limit: abs(value-limit))
+        tolerance = 5*scale + sqrt(2)
+        if abs(value-edge) > tolerance:
+            return False
+        for t, p in reversed(points[:-1]):
+            position = getattr(p, axis)
+            if abs(position-edge) > tolerance:
+                break
+            if position == edge and released-t >= self.EDGE_REST_SECONDS - 1e-9:
+                return True
+        return False
+
+    def _flick_start(self, points, scale):
+        """Walk back to the last deliberate reversal, ignoring small recoil."""
+        # A slow pull-back below throwing speed still cancels the outbound
+        # swing. Ignore up to five pixels of recoil plus diagonal rounding.
+        recoil = 5*scale + sqrt(2)
+        minimum = self.MIN_SPEED * scale
+        released, end = points[-1]
+        turn_index = len(points)-1
+        distance = 0.
+        for index in range(len(points)-2, -1, -1):
+            at, point = points[index]
+            turn_at, turn = points[turn_index]
+            span = hypot(end.x-point.x, end.y-point.y)
+            if distance > recoil:
+                # The previous stroke must head substantially against the
+                # last one. A sideways bend alone isn't a new throw.
+                dx, dy = point.x-turn.x, point.y-turn.y
+                along = dx*(end.x-turn.x) + dy*(end.y-turn.y)
+                if along >= distance * max(self.MIN_SECONDS*minimum, .5*hypot(dx, dy)):
+                    # A coarse report can straddle the turn. Use the next
+                    # point only if the remaining stroke independently meets
+                    # the time and speed limits with room for rounding.
+                    if distance < minimum*(released-turn_at):
+                        at, after = points[turn_index+1]
+                        dt = released-at
+                        tail = (end.x-after.x)*(end.x-turn.x) + (end.y-after.y)*(end.y-turn.y)
+                        if dt >= self.MIN_SECONDS and tail > distance * max(.6*distance, minimum*dt+sqrt(2)):
+                            return at, after
+                    return points[turn_index]
+            elif (distance > 5*scale and span <= recoil
+                  and released-turn_at >= self.MIN_SECONDS and turn_at-at >= self.MIN_SECONDS):
+                # At small scales the last few pixels could be rounding.
+                # Two slow intervals around the same spot confirm a setdown.
+                return at, point
+            if span > distance:
+                distance, turn_index = span, index
+        return points[0]
+
+    def release(self, now, scale, *, limits=None):
+        points = [(t, p) for t, p in self.samples if now-t <= .16]
+        if len(points) < 2 or now-self.last_moved > .13:
+            return None
+        if limits is not None:
+            # A quick flick can bounce. After a sustained stop at an edge,
+            # only motion along that edge should influence the final stroke.
+            stop_x = self._resting_at_edge(points, "x", limits[0], scale)
+            stop_y = self._resting_at_edge(points, "y", limits[1], scale)
+            if stop_x or stop_y:
+                end = points[-1][1]
+                points = [(t, Point(end.x if stop_x else p.x, end.y if stop_y else p.y)) for t, p in points]
+        at, start = self._flick_start(points, scale)
+        released, end = points[-1]
+        elapsed = released-at
+        if elapsed < self.MIN_SECONDS:
+            return None
+        dx, dy = end.x-start.x, end.y-start.y
+        distance = hypot(dx, dy)
+        speed = distance/elapsed
+        if self.last_hold is not None and at <= self.last_hold[0]:
+            # Crossing the grip threshold catches the window up to the hand
+            # in one step. Do not turn that catch-up distance into velocity.
+            held_at, offset = self.last_hold
+            speed = min(speed, (distance-offset)/max(self.MIN_SECONDS, released-held_at))
+        if speed < self.MIN_SPEED*scale:
+            return None
+        capped = 1200*scale*tanh(speed/(1200*scale))
+        return dx/distance*capped, dy/distance*capped
 
 
 class PetToss:

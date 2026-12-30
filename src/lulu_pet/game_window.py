@@ -1,5 +1,6 @@
 """A click-through hoop and the compact, nonactivating game controls."""
 
+import logging
 import tkinter as tk
 from tkinter import font as tkfont
 
@@ -8,12 +9,12 @@ try:
 except ImportError:
     Image = ImageDraw = ImageTk = None
 
-from lulu_pet.displays import Rect
+from lulu_pet.displays import Rect, beside_pet
 from lulu_pet.minigames import Hoop
 from lulu_pet.movement import Point
 from lulu_pet.window_styles import (
-    MACOS, UI_FONT, forward_overlay_close, overlay_background, own_overlay_window, repaint_overlay, set_noactivate,
-    set_passthrough, sprite_label,
+    MACOS, UI_FONT, forward_overlay_close, guard_game_repeats, overlay_background, own_overlay_window,
+    physical_key, repaint_overlay, set_card_visible, set_noactivate, set_passthrough, sprite_label,
 )
 
 
@@ -25,6 +26,7 @@ TRACK = "#506371"
 COMPLETE = "#83e1c2"
 MISSED = "#f19c91"
 ARROW_STEPS = {"Up": (0, -1), "Down": (0, 1), "Left": (-1, 0), "Right": (1, 0)}
+ACTION_KEYS = ("space", "Return", "KP_Enter")
 
 
 class GameKeys:
@@ -34,7 +36,9 @@ class GameKeys:
         self.root, self.label, self.command = root, label, command
         self.refresh = refresh
         self.held = set()
-        for key in ("space", *ARROW_STEPS, "Return", "KP_Enter"):
+        self.interrupted = set()
+        self._repeat_guard = None
+        for key in (*ACTION_KEYS, *ARROW_STEPS):
             root.bind(f"<KeyPress-{key}>", self._press, add="+")
             root.bind(f"<KeyRelease-{key}>", self._release, add="+")
         root.bind("<FocusIn>", self._focus_changed, add="+")
@@ -44,23 +48,48 @@ class GameKeys:
         return str(self.root.tk.call("focus")) in (str(self.root), str(self.label))
 
     def _press(self, event):
-        # Leave modified shortcuts (including Ctrl+Space) to the host.
-        modifiers = 0x05 | (0x18 if MACOS else 0x20000)
-        if event.state & modifiers or not self.focused():
+        if not self.focused():
             return
-        key = "Return" if event.keysym == "KP_Enter" else event.keysym
+        key = physical_key(event)
+        modifiers = 0x05 | (0x18 if MACOS else 0x20000)
+        if event.state & modifiers:
+            # Pass shortcuts such as Ctrl+Space through, but releasing Ctrl
+            # first must not turn an auto-repeat into a beat or a new round.
+            if key in ACTION_KEYS:
+                self.held.add(key)
+            return
+        self.interrupted.discard(key)
         if key in self.held:
             return "break"
-        if self.command(key):
-            if key in {"space", "Return"}:
+        if self.command("Return" if key == "KP_Enter" else key):
+            if key in ACTION_KEYS:
                 self.held.add(key)
             return "break"
 
     def _release(self, event):
-        self.held.discard("Return" if event.keysym == "KP_Enter" else event.keysym)
+        key = physical_key(event)
+        self.held.discard(key)
+        self.interrupted.discard(key)
+
+    def _ignore_repeats(self, keys):
+        # Get the native repeat bit before Tk turns it into a KeyPress. A
+        # fresh key-down always passes through and clears its own guard.
+        if self._repeat_guard is None:
+            try:
+                self._repeat_guard = guard_game_repeats(self.root, self.interrupted)
+            except (OSError, tk.TclError):
+                logging.getLogger(__name__).warning("Could not distinguish repeated game keys")
+        self.interrupted.update(keys)
+
+    def begin_game(self):
+        # A held menu confirmation belongs to the menu, even if the first
+        # repeat reaches the pet after the orange is ready to throw.
+        self._ignore_repeats(ACTION_KEYS)
 
     def _focus_changed(self, _event):
-        if not self.focused():
+        if self.held and not self.focused():
+            # The key-up may go to a different window.
+            self._ignore_repeats(self.held)
             self.held.clear()
         self.refresh()
 
@@ -124,29 +153,9 @@ class HoopWindow:
         self.window.destroy()
 
 
-def _overlap(a, b):
-    dx = min(a.right, b.right) - max(a.x, b.x)
-    dy = min(a.bottom, b.bottom) - max(a.y, b.y)
-    return max(0, dx) * max(0, dy)
-
-
 def game_card_position(work: Rect, actor: Rect, width: int, height: int, targets=()) -> Point:
     """Prefer the familiar position above Lulu, keeping playable points clear."""
-    middle = actor.x + (actor.width - width) // 2
-    center = actor.y + (actor.height - height) // 2
-    top, bottom = actor.y - height - 10, actor.bottom + 10
-    left, right = actor.x - width - 10, actor.right + 10
-    choices = ((middle, top), (middle, bottom), (left, center), (right, center),
-               (left, top), (right, top), (left, bottom), (right, bottom),
-               (work.x, work.y), (work.right - width, work.y),
-               (work.x, work.bottom - height), (work.right - width, work.bottom - height))
-
-    def penalty(point):
-        card = Rect(point.x, point.y, width, height)
-        blocked = sum(card.contains(Point(t.x + t.width // 2, t.y + t.height // 2)) for t in targets)
-        return blocked, sum(_overlap(card, zone) for zone in targets), _overlap(card, actor)
-
-    return min((work.clamp(Point(x, y), width, height) for x, y in choices), key=penalty)
+    return beside_pet(work, actor, width, height, gap=10, targets=targets)
 
 
 class GameCard:
@@ -171,11 +180,14 @@ class GameCard:
         self.window.configure(background=PANEL)
         self.title_font = tkfont.Font(root, family=UI_FONT, size=11, weight="bold")
         self.body_font = tkfont.Font(root, family=UI_FONT, size=10)
+        self.action_font = tkfont.Font(root, family=UI_FONT, size=10, weight="bold")
         self.wrap = min(max(50, work.width - 24), self.body_font.measure("橘"*16))
         self.narrow = self.wrap + 24 < self.body_font.measure("橘"*14) + 42
+        self.tight = stable_layout and self.wrap < self.body_font.measure("橘"*10)
         # Leave room for the native label's internal padding independently
         # of the meter, whose width is the full content area.
         self.text_width = self.wrap - 4
+        self.short_detail = stable_layout and self.body_font.measure("橘"*12) > self.text_width
         self.heading = tk.Label(self.window, bg=PANEL, fg=ACCENT,
                                 font=self.title_font, anchor="w", justify="left", wraplength=self.text_width)
         self.heading.pack(fill="x", padx=10, pady=(8, 2))
@@ -190,12 +202,37 @@ class GameCard:
         if stable_layout:
             # Reserve the wrapped lines before the first shot. The buttons
             # and target must stay put when the score or instructions change.
-            self.detail.configure(height=4 if self.body_font.measure("橘"*12) > self.text_width else 2)
+            self.detail.configure(height=4 if self.short_detail else 2, anchor="nw")
         self.detail.pack(fill="x", padx=10, pady=(0, 6))
         self.controls = tk.Frame(self.window, background=PANEL)
         self.controls.pack(fill="x", padx=7)
         self.key = None
         self.passthrough = None
+        self._first_paint = False
+        self._reveal_job = None
+        self._paint_failed = False
+        if not MACOS:
+            for label in (self.heading, self.detail):
+                label.bind("<Map>", self._content_mapped, add="+")
+
+    def _content_mapped(self, _event):
+        if (self._first_paint and self._reveal_job is None
+                and self.heading.winfo_viewable() and self.detail.winfo_viewable()):
+            self._reveal_job = self.window.after_idle(self._reveal)
+
+    def _reveal(self):
+        self._reveal_job = None
+        if not self.window.winfo_viewable():
+            return
+        self._first_paint = False
+        try:
+            repaint_overlay(self.window)
+            set_card_visible(self.window, True)
+        except (OSError, tk.TclError):
+            # The next normal sync takes the same cancellation path as an
+            # initial show failure. Never keep an invisible round running.
+            self._paint_failed = True
+            logging.getLogger(__name__).exception("Could not reveal game controls")
 
     def progress(self, total, results, current=None):
         self._meter(("progress", total, results, current))
@@ -231,6 +268,8 @@ class GameCard:
             bar(0, width, TRACK)
             bar(0, round(width*fraction), ACCENT if fraction >= minimum else MISSED)
             mark = round(width*minimum)
+            # Keep the white threshold visible against the filled orange.
+            bar(mark-2, mark+2, PANEL)
             bar(mark-1, mark+1, TEXT)
         else:
             _, total, results, current = self.meter_key
@@ -241,8 +280,11 @@ class GameCard:
                 if i < len(results):
                     bar(left, right, COMPLETE if results[i] else MISSED)
                     if not results[i]:
-                        mid = (left+right)//2
-                        bar(mid-2, mid+2, PANEL)
+                        # One unbroken outline per miss, even without color.
+                        stroke = max(2, round(height/4))
+                        if right-left > 2*stroke:
+                            canvas.create_rectangle(left+stroke, stroke, right-stroke, height-stroke,
+                                                    fill=PANEL, outline="")
                 else:
                     bar(left, right, ACCENT if i == current else TRACK)
 
@@ -255,46 +297,66 @@ class GameCard:
             widget.pack_forget()
         self.window.columnconfigure(0, weight=1)
         self.heading.configure(text=title, height=1, width=1, pady=0, borderwidth=0)
-        self.detail.configure(text=detail, width=1, height=1, pady=0, borderwidth=0)
-        self.meter.configure(width=1)
-        self.heading.grid(row=0, column=0, sticky="ew", padx=7)
-        self.meter.grid(row=1, column=0, sticky="ew", padx=10)
-        self.detail.grid(row=2, column=0, sticky="ew", padx=7)
-        self.controls.grid(row=0, rowspan=3, column=1, sticky="e", padx=4)
+        self.detail.configure(text=detail, width=1, height=1, pady=0, borderwidth=0, anchor="w")
+        # Spend a little of the thickest meter's height on outer margins
+        # without making the card any taller or covering the playing area.
+        height = self.meter.winfo_reqheight()
+        margin = min(2, max(0, (height-7)//2))
+        self.meter.configure(width=1, height=height-2*margin)
+        inset = 3 if self.tight else 7
+        self.heading.grid(row=0, column=0, sticky="ew", padx=inset, pady=(margin, 0))
+        self.meter.grid(row=1, column=0, sticky="ew", padx=inset+1)
+        self.detail.grid(row=2, column=0, sticky="ew", padx=inset, pady=(0, margin))
+        for button in self.controls.winfo_children():
+            button.pack_configure(pady=4)
+        self.controls.grid(row=0, rowspan=3, column=1, sticky="e", padx=2 if self.tight else 4)
 
     def show(self, title: str, detail: str, buttons: tuple = (), *, compact=None) -> None:
+        if self._paint_failed:
+            raise OSError("Game controls unavailable")
         if self.compact and compact:
             title, detail = compact
         key = (title, detail, buttons)
-        if self.key == key:
+        if self.key == key and self.window.state() != "withdrawn":
             return
         resize = self.key is None or not self.stable_layout
         if self.title_font.measure(title) > self.text_width:
             title = title.replace(" · ", "\n", 1)
-            if self.stable_layout and self.key is None:
-                # Keep the meter and End button at their original height
-                # when the later result heading fits on one line.
+            if any(self.title_font.measure(line) > self.text_width for line in title.splitlines()):
+                title = title.replace(" ", "")
+        if self.stable_layout and self.key is None:
+            # Reserve the score's wrapped line even for a short opening demo.
+            if "\n" in title or self.title_font.measure("这一轮完成 · 4 拍") > self.text_width:
                 self.heading.configure(height=2)
         self.heading.configure(text=title)
         self.detail.configure(text=detail)
         if self.key is None or self.key[2] != buttons:
             for child in self.controls.winfo_children():
                 child.destroy()
+            # Use the same button spacing from the first turn through replay.
+            # Both actions must fit without displacing the End button.
+            spacing = dict(highlightthickness=0, borderwidth=0) if self.tight else {}
             for index, (text, action) in enumerate(buttons):
                 primary = len(buttons) > 1 and index == 0
                 if primary and self.compact and self.narrow:
                     text = "再来"
+                # A bold Win32 Tk label can request two extra pixels on
+                # either axis. Spend one pixel of its padding on each side.
+                trim = 1 if primary else 0
                 tk.Button(self.controls, text=text, command=action, takefocus=False, cursor="hand2",
-                          font=self.body_font, bg=ACCENT if primary else "#394956", fg=PANEL if primary else TEXT,
+                          font=self.action_font if primary else self.body_font,
+                          bg=ACCENT if primary else "#30414d", fg=PANEL if primary else MUTED,
                           activebackground="#ffe3b7" if primary else TRACK, activeforeground=PANEL if primary else TEXT,
-                          relief="flat", padx=11, pady=4).pack(side="left" if primary else "right", padx=3, pady=(0, 8))
+                          relief="flat", padx=(3 if self.tight else 11)-trim, pady=4-trim, **spacing).pack(
+                              side="left" if primary else "right", padx=2 if self.tight else 3,
+                              pady=4 if self.compact else (0, 8))
         self.key = key
         if resize:
             self.window.update_idletasks()
             width, height = self.window.winfo_reqwidth(), self.window.winfo_reqheight()
             point = game_card_position(self.work, self.actor, width, height, self.targets)
             box = Rect(point.x, point.y, width, height)
-            if compact and any(_overlap(box, target) for target in self.targets):
+            if compact and any(box.overlap(target) for target in self.targets):
                 self._compact_layout(*compact)
                 self.key = (*compact, buttons)
                 self.window.update_idletasks()
@@ -307,13 +369,23 @@ class GameCard:
             repaint_overlay(self.window)
             own_overlay_window(self.window, self.root)
             set_noactivate(self.window)
-            set_passthrough(self.window, passthrough, stable_layer=self.stable_layout)
+            set_passthrough(self.window, passthrough, stable_layer=True)
             self.passthrough = passthrough
         if self.root.state() != "withdrawn" and self.window.state() == "withdrawn":
+            if not MACOS:
+                # On Win32 the parent can already be visible while both
+                # packed labels still measure 1x1, even after an idle flush.
+                self._first_paint = True
+                set_card_visible(self.window, False)
             self.window.deiconify()
         repaint_overlay(self.window)
 
     def close(self) -> None:
+        self._first_paint = False
+        self.key = None  # Release bound button commands on the Tk thread.
+        if self._reveal_job is not None:
+            self.window.after_cancel(self._reveal_job)
+            self._reveal_job = None
         self.window.destroy()
 
 

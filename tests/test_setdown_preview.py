@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from lulu_pet.companion import Action
 import test_work_touch_preview as preview
@@ -57,7 +57,7 @@ class SetdownPreviewTests(unittest.TestCase):
         self.assertEqual(token[0], "land")
         again = self.event(158, 166)
         offset = self.pet.drag_offset
-        with patch.object(self.pet, "_place", wraps=self.pet._place) as place:
+        with patch.object(self.pet, "_place", new=Mock(wraps=self.pet._place)) as place:
             self.act(101.83, self.pet._on_drag, again)
         self.assertTrue(self.pet.drag_active)
         point = place.call_args.args[0]

@@ -1,6 +1,8 @@
 """One settings window; drafts are validated before any application callback."""
 
 from contextlib import nullcontext
+import logging
+from math import ceil
 import tkinter as tk
 from tkinter import ttk
 
@@ -10,14 +12,17 @@ except ImportError:
     Image = ImageTk = None
 
 from lulu_pet.behavior_options import ACTIVITY_LABELS, BehaviorOptions
+from lulu_pet.bond import Bond
+from lulu_pet.bond_record import BondRecord
 from lulu_pet.interaction_frequency import LABELS
+from lulu_pet.interaction_guide import InteractionGuide
 from lulu_pet.life_reminders import ReminderOptions
 from lulu_pet.movement import Point
 from lulu_pet.preferences import PreferencesError
 from lulu_pet.reminder_panel import ReminderInputError, ReminderPanel
 from lulu_pet.reminder_surface import SUBTLE
-from lulu_pet.settings_page import FormButton, FormCheck, FormFrame, FormKeys, FormLabel, SettingsPage, form_fonts
-from lulu_pet.window_styles import MACOS, bind_escape, bind_form_repeats
+from lulu_pet.settings_page import FormButton, FormCheck, FormFrame, FormKeys, FormLabel, InputRow, SettingsPage, form_fonts
+from lulu_pet.window_styles import MACOS, bind_escape, bind_form_repeats, defer_window_visibility, repaint_overlay
 
 
 SAVE_WARNING = "本次生效但未保存，点应用重试"
@@ -32,88 +37,111 @@ class SettingsWindow:
                  break_minutes=50, rest_minutes=2, on_rest_settings=None,
                  reminder_options=None, on_reminders=None, on_done=None, on_mute=None, on_back=None,
                  on_preview=None, behavior=None, on_behavior=None, modes=None, on_modes=None,
-                 bond_label="", on_close=None, on_story=None, asset_root=None, on_cancel_preview=None,
+                 bond=Bond(), on_close=None, on_story=None, asset_root=None, on_cancel_preview=None,
                  apply_scope=nullcontext, initial_page="appearance", story_blocker=None, on_resume_rest=None,
                  calendar_preview=None):
         self.body_font, self.emphasis_font = form_fonts(root)
         self.line = self.body_font.metrics("linespace")
         self.window = tk.Toplevel(root)
-        self.window.withdraw()
-        self.window.transient(root)
-        self.window.title("噜噜设置")
-        self.window.attributes("-topmost", True)
-        self.window.resizable(False, False)
-        bind_form_repeats(self.window)
-        self.on_apply, self.on_frequency = on_apply, on_frequency
-        self.on_rest_settings, self.on_reminders = on_rest_settings, on_reminders
-        self.on_behavior, self.on_modes, self.on_close = on_behavior, on_modes, on_close
-        self.on_cancel_preview = on_cancel_preview
-        self.story_blocker = story_blocker
-        self._story_state = None
-        self.apply_scope = apply_scope
-        self.unsaved = self.closed = False
-        self.profile_protected = False
-        self._traces = []
-        self.current_desktop = (percent, display_id, confined, throwable)
-        self.current_rest = (break_minutes, rest_minutes)
-        self.frequency_value = frequency
-        self.behavior = behavior or BehaviorOptions()
-        self.current_modes = dict(modes or {"quiet": quiet, "work": work})
-        self.current_reminders = (reminder_options or ReminderOptions(), break_minutes, rest_minutes)
-        self.ids = [display.id for display in region.displays]
-        self.error_var = tk.StringVar(self.window)
-        self.feedback_var = tk.StringVar(self.window)
-        self.size_var = tk.DoubleVar(self.window, percent)
-        self._preview_key = None
-        self._preview_job = None
-        self._wide_width = None
-        self._compact_width = None
-        self._message_rows = 0
-        self.size_text = tk.StringVar(self.window, f"{percent}%")
-        self.display_var = tk.StringVar(self.window)
-        self.confine_var = tk.BooleanVar(self.window, confined)
-        self.throw_var = tk.BooleanVar(self.window, throwable)
-        self.syncing = False
-        self.region = region
-        self.frame = frame = FormFrame(self.window, padding=10)
-        frame.pack(fill="both", expand=True)
-        frame.bind("<Destroy>", self._release_traces)
-        self.notebook = ttk.Notebook(frame, width=1, height=1, style="LuluSettings.TNotebook")
-        self.notebook.pack(fill="both", expand=True)
-        self.pages = {}
-        for name, title in (("appearance", "外观与屏幕"), ("companion", "陪伴"), ("reminders", "提醒")):
-            page = SettingsPage(self.notebook, padding=14 if name != "reminders" else 0,
-                                reserve_scrollbar=name == "reminders")
-            self.pages[name] = page
-            self.notebook.add(page, text=title)
-        self._build_appearance(asset_root)
-        self.update_displays(region, display_id)
-        self._build_companion(frequency, bond_label, self._while_open(on_story))
-        noop = lambda *args: None
-        self.reminders = ReminderPanel(root, self.current_reminders[0], break_minutes, rest_minutes,
-                                       on_reminders or noop, self._while_open(on_done or noop),
-                                       self._while_open(on_mute or noop), self._while_open(on_back or noop),
-                                       region.display(display_id).work, parent=self.pages["reminders"].body, host=self.window,
-                                       on_preview=self._while_open(on_preview),
-                                       work_mode=self.mode_vars.get("work") if on_modes else None,
-                                       on_resume_rest=self._while_open(on_resume_rest), calendar_preview=calendar_preview,
-                                       keys=FormKeys(self.window, lambda: self.apply()))
-        self.break_var, self.rest_var = self.reminders.rest_interval, self.reminders.rest_minutes
-        self._build_footer(frame)
-        self._watch_drafts()
-        self._refresh_mode_summary()
-        self.window.protocol("WM_DELETE_WINDOW", self.close)
-        bind_escape(root, self.window, lambda event: self.close(escape=True))
-        modifier = "Command" if MACOS else "Control"
-        for number, name in enumerate(self.pages, 1):
-            self.window.bind(f"<{modifier}-Key-{number}>",
-                             lambda event, page=name: self._page_key(page))
-        for page in self.pages.values():
-            page.bind_controls()
-        self._preview_layout = None
-        self.pages["appearance"].canvas.bind("<Configure>", self._appearance_resized, add="+")
-        self.select_page(initial_page)
-        self._fit(region.display(display_id).work, root)
+        try:
+            self.window.withdraw()
+            self.window.transient(root)
+            self.window.title("噜噜设置")
+            self.window.attributes("-topmost", True)
+            self.window.resizable(False, False)
+            bind_form_repeats(self.window)
+            self.on_apply, self.on_frequency = on_apply, on_frequency
+            self.on_rest_settings, self.on_reminders = on_rest_settings, on_reminders
+            self.on_behavior, self.on_modes, self.on_close = on_behavior, on_modes, on_close
+            self.on_cancel_preview = on_cancel_preview
+            self.story_blocker = story_blocker
+            self._story_state = None
+            self._short_companion = False
+            self._short_view = False
+            self._note_width = None
+            self.dirty = False
+            self.apply_scope = apply_scope
+            self.unsaved = self.closed = False
+            self.profile_protected = False
+            self._traces = []
+            self.current_desktop = (percent, display_id, confined, throwable)
+            self.current_rest = (break_minutes, rest_minutes)
+            self.frequency_value = frequency
+            self.behavior = behavior or BehaviorOptions()
+            self.current_modes = dict(modes or {"quiet": quiet, "work": work})
+            self.current_reminders = (reminder_options or ReminderOptions(), break_minutes, rest_minutes)
+            self.ids = [display.id for display in region.displays]
+            self.error_var = tk.StringVar(self.window)
+            self.feedback_var = tk.StringVar(self.window)
+            self.size_var = tk.DoubleVar(self.window, percent)
+            self._preview_key = None
+            self._preview_job = None
+            self._reveal = self._reveal_job = None
+            self._waiting_for_map = False
+            self._paint_revision = 0
+            self._tab_paint_job = None
+            self._painting_page = None
+            self._wide_width = None
+            self._compact_width = None
+            self._work_width = None
+            self._message_rows = 0
+            self.size_text = tk.StringVar(self.window, f"{percent}%")
+            self.display_var = tk.StringVar(self.window)
+            self.confine_var = tk.BooleanVar(self.window, confined)
+            self.throw_var = tk.BooleanVar(self.window, throwable)
+            self.syncing = False
+            self.region = region
+            self.frame = frame = FormFrame(self.window, padding=10)
+            frame.pack(fill="both", expand=True)
+            frame.bind("<Destroy>", self._release_traces)
+            self.notebook = ttk.Notebook(frame, width=1, height=1, style="LuluSettings.TNotebook")
+            self.notebook.pack(fill="both", expand=True)
+            self.pages = {}
+            for name, title in (("appearance", "外观与屏幕"), ("companion", "陪伴"), ("reminders", "提醒")):
+                page = SettingsPage(self.notebook, padding=14 if name != "reminders" else 0,
+                                    reserve_scrollbar=name == "reminders")
+                self.pages[name] = page
+                self.notebook.add(page, text=title)
+            self._build_appearance(asset_root)
+            self.update_displays(region, display_id)
+            keys = FormKeys(self.window, lambda: self.apply())
+            self._build_companion(frequency, bond, self._while_open(on_story), keys)
+            noop = lambda *args: None
+            self.reminders = ReminderPanel(root, self.current_reminders[0], break_minutes, rest_minutes,
+                                           on_reminders or noop, self._while_open(on_done or noop),
+                                           self._while_open(on_mute or noop), self._while_open(on_back or noop),
+                                           region.display(display_id).work, parent=self.pages["reminders"].body, host=self.window,
+                                           on_preview=self._while_open(on_preview),
+                                           work_mode=self.mode_vars.get("work") if on_modes else None,
+                                           on_resume_rest=self._while_open(on_resume_rest), calendar_preview=calendar_preview,
+                                           keys=keys)
+            self.break_var, self.rest_var = self.reminders.rest_interval, self.reminders.rest_minutes
+            self._build_footer(frame)
+            keys.bind_actions(frame)
+            self._watch_drafts()
+            self._refresh_mode_summary()
+            self.window.protocol("WM_DELETE_WINDOW", self.close)
+            bind_escape(root, self.window, lambda event: self.close(escape=True))
+            modifier = "Command" if MACOS else "Control"
+            for number, name in enumerate(self.pages, 1):
+                self.window.bind(f"<{modifier}-Key-{number}>",
+                                 lambda event, page=name: self._page_key(page))
+            for page in self.pages.values():
+                page.bind_controls()
+            self._preview_layout = None
+            self.pages["appearance"].canvas.bind("<Configure>", self._appearance_resized, add="+")
+            self.select_page(initial_page)
+            self._fit(region.display(display_id).work, root)
+            if self.window.tk.call("tk", "windowingsystem") == "win32":
+                # Tk can paint a partially mapped page before delivering
+                # NotebookTabChanged. Join the layout pass that maps it.
+                for page in self.pages.values():
+                    page.bind("<Map>", self._page_mapped, add="+")
+        except Exception:
+            # The caller cannot close a form whose constructor never returned.
+            # Destroy also runs the trace cleanup on the frame and panel.
+            self.window.destroy()
+            raise
 
     def _while_open(self, callback):
         # An Escape close retires the editor before Tk drains the remaining
@@ -248,7 +276,15 @@ class SettingsWindow:
             canvas.create_text(width//2, bottom, text=f"安装 Pillow 后使用 {percent}%",
                                font=self.body_font, fill="#775437")
             return
+        compact = self.preview_sprite is not None and width < self.line * 14
         x = width*.44 if self.preview_sprite else width//2
+        if compact:
+            # Allocate the widest readout once per layout so the sprite
+            # stays put when dragging through two- and three-digit sizes.
+            wide, tall = display.sprite_size(140)
+            readout = max(self.emphasis_font.measure("140%→100%"),
+                          self.body_font.measure(f"{wide}×{tall} 像素"))
+            x = max(24, min(x, width-readout-10))
         anchor = "w" if self.preview_sprite else "center"
         if self.preview_sprite:
             sprite = self.preview_sprite
@@ -258,8 +294,7 @@ class SettingsWindow:
             size = max(1, round(base*fitted))
             scaled = sprite.resize((round(size*sprite.width/sprite.height), size), Image.Resampling.LANCZOS)
             self.preview_image = ImageTk.PhotoImage(scaled, master=canvas)
-            canvas.create_image(width*.22, height*.94, image=self.preview_image, anchor="s")
-        compact = self.preview_sprite is not None and width < self.line * 14
+            canvas.create_image(x/2, height*.94, image=self.preview_image, anchor="s")
         caption = f"预览 {percent}%" if compact else f"大小预览  ·  {percent}%"
         actual = round(fitted*100)
         if actual < percent:
@@ -274,10 +309,11 @@ class SettingsWindow:
         canvas.create_text(x, bottom, text=pixels, anchor=anchor,
                            font=self.body_font, fill="#775437")
 
-    def _build_companion(self, frequency, bond_label, on_story):
+    def _build_companion(self, frequency, bond, on_story, keys):
         companion = self.pages["companion"].body
         companion.columnconfigure((0, 1), weight=1, uniform="companion")
-        FormLabel(companion, text="自主互动频率").grid(row=0, column=0, sticky="w", pady=5)
+        self.frequency_label = FormLabel(companion, text="自主互动频率")
+        self.frequency_label.grid(row=0, column=0, sticky="w", pady=5)
         self.frequency_keys = list(LABELS)
         self.frequency_var = tk.StringVar(self.window)
         self.frequency_box = ttk.Combobox(companion, textvariable=self.frequency_var, values=list(LABELS.values()),
@@ -313,23 +349,29 @@ class SettingsWindow:
         self.mode_card = FormLabel(companion, textvariable=self.mode_summary, wraplength=self.line*21,
                                    padding=(8, 6), anchor="w", justify="left")
         self.mode_card.grid(row=9, columnspan=2, sticky="ew", pady=(6, 8))
-        self.story_hint = FormLabel(companion, foreground=SUBTLE, wraplength=self.line*21)
-        self.story_hint.grid(row=10, columnspan=2, sticky="w", pady=2)
+        self.guide = InteractionGuide(self.pages["companion"], self.body_font, keys, self.preview_sprite)
+        self.guide.grid(row=10, columnspan=2, sticky="ew", pady=(0, 7))
+        # Keep the warning in view whichever direction focus enters from.
+        stories = InputRow(companion)
+        stories.grid(row=11, columnspan=2, sticky="ew")
+        stories.columnconfigure((0, 1), weight=1, uniform="stories")
+        self.story_hint = FormLabel(stories, foreground=SUBTLE, wraplength=self.line*21)
+        self.story_hint.grid(row=0, columnspan=2, sticky="w", pady=2)
         self.story_buttons = {}
         for column, (key, label) in enumerate((("cup", "扶稳小杯子"), ("gift", "给你小橘子"))):
-            button = FormButton(companion, text=label, command=lambda name=key: on_story(name),
+            button = FormButton(stories, text=label, command=lambda name=key: on_story(name),
                                 state="normal" if on_story else "disabled")
-            button.grid(row=11, column=column, sticky="ew", padx=2, pady=(8, 2))
+            button.grid(row=1, column=column, sticky="ew", padx=2, pady=(8, 2))
+            keys.bind_button(button)
             self.story_buttons[key] = button
         self.refresh_stories()
         self.mode_status = tk.StringVar(self.window)
-        self.companion_notes = (
-            self.story_hint,
-            FormLabel(companion, textvariable=self.mode_status, wraplength=self.line*21),
-            FormLabel(companion, text=bond_label, wraplength=self.line*21),
-        )
-        for row, note in enumerate(self.companion_notes[1:], 12):
-            note.grid(row=row, columnspan=2, sticky="w", pady=6 if row == 12 else 5)
+        status = FormLabel(companion, textvariable=self.mode_status, wraplength=self.line*21)
+        status.grid(row=12, columnspan=2, sticky="w", pady=6)
+        self.companion_notes = self.story_hint, status
+        ttk.Separator(companion).grid(row=13, columnspan=2, sticky="ew", pady=2)
+        self.record = BondRecord(self.pages["companion"], self.body_font, bond, keys)
+        self.record.grid(row=14, columnspan=2, sticky="ew", pady=5)
         self.pages["companion"].canvas.bind("<Configure>", self._wrap_companion_notes, add="+")
 
     def _wrap_companion_notes(self, event):
@@ -337,9 +379,17 @@ class SettingsWindow:
         # scrollbar can appear as the explanation grows to two lines.
         if event.width < 2:
             return
-        width = max(180, min(self.line*21, event.width-36))
+        self._fit_companion_notes(max(180, min(self.line*21, event.width-36)))
+        self._wrap_story_warning()
+
+    def _fit_companion_notes(self, width):
+        if self._note_width == width:
+            return
+        self._note_width = width
         for note in self.companion_notes:
             note.configure(wraplength=width)
+        self.record.wrap(width)
+        self.guide.wrap(width)
         self.mode_card.configure(wraplength=width-20)
 
     def refresh_stories(self):
@@ -347,13 +397,24 @@ class SettingsWindow:
         if self._story_state == reasons:
             return
         self._story_state = reasons
-        hint = "立即互动会关闭设置，请先应用要保留的修改"
         if self.story_blocker:
             for key, button in self.story_buttons.items():
                 button.configure(state="disabled" if reasons[key] else "normal")
-            if all(reasons.values()):
-                hint = reasons["cup"]
-        self.story_hint.configure(text=hint)
+        self._wrap_story_warning()
+
+    def _wrap_story_warning(self):
+        # Width alone misses short, wide work areas and a second footer
+        # line. Leave room for both buttons, their padding and the focus inset.
+        height = self.pages["companion"].canvas.winfo_height()
+        button_height = max(button.winfo_reqheight() for button in self.story_buttons.values())
+        short = self._short_companion or 1 < height < 2*self.line + button_height + 24
+        hint = "先应用，互动会关窗" if short else "立即互动会关闭设置，请先应用要保留的修改"
+        if self._story_state and all(self._story_state.values()):
+            hint = self._story_state["cup"]
+        warn = self.dirty and any(not button.instate(("disabled",)) for button in self.story_buttons.values())
+        color = "#804515" if warn else SUBTLE
+        if self.story_hint.cget("text") != hint or str(self.story_hint.cget("foreground")) != color:
+            self.story_hint.configure(text=hint, foreground=color)
 
     def _build_footer(self, frame):
         controls = FormFrame(frame)
@@ -371,6 +432,7 @@ class SettingsWindow:
         self.message = FormLabel(slot, foreground="#176144", anchor="w", width=1)
         self.message.pack(fill="both", expand=True)
         slot.bind("<Configure>", lambda event: self.message.configure(wraplength=max(1, event.width-4)))
+        controls.bind("<Configure>", lambda _event: self._place_message())
         self._watch(self.error_var, self._show_message)
         self._watch(self.feedback_var, self._show_message)
 
@@ -395,6 +457,8 @@ class SettingsWindow:
         if self.closed or (self.unsaved, self.profile_protected) == (pending, protected):
             return
         self.unsaved = pending
+        if self.profile_protected != protected:
+            self.record.refresh(self.record.bond, protected=protected)
         self.profile_protected = protected
         if pending and self.feedback_var.get():
             self.feedback_var.set("")
@@ -406,7 +470,11 @@ class SettingsWindow:
         if self._compact_width is None or not text:
             return False
         buttons = (self.close_button, self.apply_button, self.revert_button)
-        room = self._compact_width - sum(button.winfo_reqwidth() for button in buttons) - 16
+        # The fitted notebook can be narrower than this screen's limit.
+        width = self.message_slot.master.winfo_width()
+        if width <= 1:
+            width = self._compact_width
+        room = width - sum(button.winfo_reqwidth() for button in buttons) - 20
         return self.body_font.measure(text) > room
 
     def _place_message(self):
@@ -436,34 +504,77 @@ class SettingsWindow:
 
     def _adapt_width(self, area):
         initial = self._wide_width is None
+        choices = (self.frequency_box, self.preferred_box, self.less_box)
         if initial:
             self._wide_width = max(page.body.winfo_reqwidth() for page in self.pages.values())
+            self._wide_choice = max(box.winfo_reqwidth() for box in choices)
+            self._wide_frequency = self.frequency_label.winfo_reqwidth()
         # Reserve room for the frame, native borders and a vertical scrollbar.
         # Measure the original pages once so a narrower arrangement cannot
         # change the decision when the same screen is reported again.
-        available = area.width - 50 - self.pages["appearance"].vertical.winfo_reqwidth()
+        bar = self.pages["appearance"].vertical.winfo_reqwidth()
+        available = area.width - 50 - bar
         width = max(260, available) if available < self._wide_width else None
-        if not initial and width == self._compact_width:
+        # Two tab strips, style choices and the footer must leave room for
+        # the name, time and action of the first reminder on short screens.
+        # Reserve the two-line save warning and a wrapped countdown too.
+        short = area.height < 10*self.line + 140
+        if not initial and (area.width, width, short) == (self._work_width, self._compact_width, self._short_view):
             return
+        self._work_width = area.width
         self._compact_width = width
+        self._short_view = short
         # A draft or save warning can make the vertical bar appear while
         # the pointer is over a preset or still dragging the slider.
         self.pages["appearance"].reserve_vertical_space(width is not None)
         narrow = width is not None and width < self.body_font.measure("橘"*18) + 42
-        for name in ("appearance", "companion"):
-            self.pages[name].body.configure(padding=(8, 14) if narrow else 14)
+        slim = narrow and width < 2*self._wide_frequency + 16
+        # Try each narrower layout in order. Jumping straight to the
+        # smallest one can split the weekday row as the screen gets wider.
+        border = max(0, self.window.winfo_rootx()-self.window.winfo_x())
+        room = area.width - 2*border - 20 - 4 - bar  # frame padding and notebook edges
+        for stack, compact in ((False, False), (True, False), (True, True)):
+            if (narrow and not stack) or (slim and not compact):
+                continue
+            self._arrange_controls(width, choices, narrow=stack, slim=compact)
+            if width is None or all(page.body.winfo_reqwidth() <= room for page in self.pages.values()):
+                break
+
+    def _arrange_controls(self, width, choices, *, narrow, slim):
+        self._short_companion = slim
+        # Even a small requested notebook width cannot shrink its native
+        # tab strip. Reclaim the margins before measuring the whole window.
+        prefix = "Short." if self._short_view else "Narrow." if slim else ""
+        self.notebook.configure(style=prefix+"LuluSettings.TNotebook")
+        self.frame.configure(padding=(3 if slim else 10, 4 if self._short_view else 10))
+        self.close_button.master.pack_configure(pady=(3 if self._short_view else 8, 0))
+        padding = (8, 14) if narrow else 14
+        self.pages["appearance"].body.configure(padding=padding)
+        companion = self.pages["companion"].body
+        companion.configure(padding=(2, 14) if slim else padding)
+        for widget in companion.winfo_children():
+            if isinstance(widget, ttk.Checkbutton):
+                widget.configure(style="Compact.LuluSettings.TCheckbutton" if slim else "LuluSettings.TCheckbutton")
+        self.frequency_label.configure(text="互动频率" if self._short_companion else "自主互动频率")
+        self._wrap_story_warning()
         for button, normal in ((self.close_button, 6), (self.apply_button, 6), (self.revert_button, 8)):
             button.configure(width=0 if width else normal)
         self._message_rows = None
         self._place_message()
-        for note in self.companion_notes:
-            note.configure(wraplength=width-36 if width is not None else self.line*21)
-        self.mode_card.configure(wraplength=width-56 if width is not None else self.line*21)
-        self.display_box.configure(width=20 if width else 28)
-        for box in (self.frequency_box, self.preferred_box, self.less_box):
-            box.configure(width=9 if narrow else 14)
+        self._fit_companion_notes(width-36 if width is not None else self.line*21)
+        self.display_box.configure(width=14 if slim else 20 if width else 28)
+        # The two companion columns share a width, including the native
+        # combobox arrow. Measure it before compacting any of the rows.
+        columns = 8 if self._short_companion else 9 if narrow else 14
+        if width is not None and not narrow:
+            room = (width-28)//2
+            shortfall = max(0, self._wide_choice-room)
+            columns = max(9, 14-ceil(shortfall / max(1, self.body_font.measure("0"))))
+        for box in choices:
+            box.configure(width=columns)
         for button in self.story_buttons.values():
-            button.configure(width=0 if narrow else "")
+            button.configure(width=0 if narrow else "",
+                             style="Compact.LuluSettings.TButton" if slim else "LuluSettings.TButton")
         presets = self.size_buttons[60].master
         presets.columnconfigure(5, weight=int(narrow), uniform="preset" if narrow else "")
         for index, button in enumerate(self.size_buttons.values()):
@@ -473,7 +584,7 @@ class SettingsWindow:
             row, col = divmod(index, 3) if narrow else (0, index)
             span = (3 if row else 2) if narrow else 1
             button.grid_configure(row=row, column=col*span, columnspan=span, pady=2 if narrow else 0)
-        self.reminders.adapt_width(width, narrow=narrow)
+        self.reminders.adapt_width(width, narrow=narrow, slim=slim, short=self._short_view)
         self.window.update_idletasks()
 
     def _fit(self, area, root=None):
@@ -524,7 +635,87 @@ class SettingsWindow:
         window.geometry(f"{width-2*border}x{height-caption-border}+{point.x}+{point.y}")
         if show_after_fit:
             window.update_idletasks()
+            if not getattr(root, "_lulu_plain_settings", False):
+                try:
+                    self._reveal = defer_window_visibility(window, revision=lambda: self._paint_revision)
+                except (OSError, tk.TclError):
+                    # No compositor or native wrapper yet. Keep the normal
+                    # opaque path available on older Windows installations.
+                    self._reveal = None
             window.deiconify()
+            if self._reveal is not None:
+                self._reveal_job = window.after_idle(self._present, True)
+
+    def _page_mapped(self, event):
+        # A caller can change the initial page while the compositor is
+        # finishing its first frame. Include that page in the same flush.
+        if self.closed or self._tab_paint_job is not None:
+            return
+        selected = self.notebook.select()
+        if (self._painting_page == selected or (event is not None and str(event.widget) != selected)
+                or (self._reveal is not None and self._reveal_job is None)):
+            return
+        if self._waiting_for_map:
+            self._waiting_for_map = False
+            self.window.after_cancel(self._reveal_job)
+            self._reveal_job = self.window.after_idle(self._present, True)
+            return
+        self._tab_paint_job = self.window.after_idle(self._paint_page)
+
+    def _paint_page(self):
+        self._tab_paint_job = None
+        if self.closed or not self.window.winfo_viewable():
+            return
+        # Several selections in the same turn settle on the current page.
+        # This runs on entry only, never on scroll or a countdown update.
+        self._painting_page = self.notebook.select()
+        try:
+            repaint_overlay(self.window)
+            self._paint_revision += 1
+        except (OSError, tk.TclError):
+            # A callback in the idle flush can also dismiss this editor.
+            # Do not prevent the first presentation from completing.
+            if not self.closed and self.window.winfo_exists():
+                self.window.update_idletasks()
+        finally:
+            self._painting_page = None
+
+    def _present(self, settle=False, fallback=False):
+        self._reveal_job = None
+        self._waiting_for_map = False
+        if self.closed or self._reveal is None:
+            return
+        try:
+            if settle:
+                self.window.update_idletasks()
+                if self.closed or self._reveal is None:
+                    return
+            # The native wrapper can be visible with none of the notebook
+            # pages mapped yet. A Map event wins over the bounded fallback
+            # on systems where Tk does not deliver it during the idle pass.
+            page = self.notebook.nametowidget(self.notebook.select())
+            if not fallback and not page.winfo_ismapped():
+                self._waiting_for_map = True
+                self._reveal_job = self.window.after(250, self._present, True, True)
+                return
+            if settle or self._tab_paint_job is not None:
+                if self._tab_paint_job is not None:
+                    self.window.after_cancel(self._tab_paint_job)
+                self._paint_page()
+                if self.closed or self._reveal is None:
+                    return
+            if self._reveal():
+                self._reveal = None
+            else:
+                self._reveal_job = self.window.after(2, self._present)
+        except (OSError, tk.TclError) as error:
+            if self.closed or self._reveal is None:
+                return
+            # Never leave an unreachable editor owning a settings session.
+            # The next open on this root uses the normal window path.
+            logging.getLogger(__name__).warning("Could not present settings: %s", error)
+            self.window.master._lulu_plain_settings = True
+            self.close()
 
     def _live_fields(self):
         yield self.frequency_var, LABELS[self.frequency_value]
@@ -537,7 +728,6 @@ class SettingsWindow:
         yield from self.reminders.draft_fields(*self.current_reminders)
 
     def _watch_drafts(self):
-        self.dirty = False
         variables = [self.size_var, self.display_var, self.confine_var, self.throw_var]
         self._desktop_fields = {str(variable) for variable in variables}
         variables.extend(variable for variable, _ in self._live_fields())
@@ -548,6 +738,14 @@ class SettingsWindow:
         self._traces.append((variable, variable.trace_add("write", callback)))
 
     def _release_traces(self, _event=None):
+        if self._tab_paint_job is not None:
+            self.window.after_cancel(self._tab_paint_job)
+            self._tab_paint_job = None
+        if self._reveal_job is not None:
+            self.window.after_cancel(self._reveal_job)
+            self._reveal_job = None
+        self._waiting_for_map = False
+        self._reveal = None
         if self._preview_job is not None:
             self.window.after_cancel(self._preview_job)
             self._preview_job = None
@@ -583,6 +781,7 @@ class SettingsWindow:
         if self.dirty != dirty:
             self.dirty = dirty
             self.revert_button.configure(state="normal" if dirty else "disabled")
+            self._wrap_story_warning()
         self._show_message()
 
     def revert(self):
@@ -624,9 +823,13 @@ class SettingsWindow:
         frequency = self.frequency_var.get()
         reduced = self.reduced_var.get()
         interval = self.reminders.work_interval() if modes.get("work") else None
+        options = self.current_reminders[0]
+        hours = (options.start_minute, options.end_minute) if options.schedule_enabled else ()
         pending = (modes != self.current_modes or frequency != LABELS[self.frequency_value]
                    or reduced != self.behavior.reduced_motion
-                   or (modes.get("work") and interval != self.current_rest[0]))
+                   or (modes.get("work") and interval != self.current_rest[0])
+                   or (bool(interval) and (self.reminders.schedule_hours() != hours
+                                            or self.reminders.weekdays.get() != options.weekdays_only)))
         active = [label for name, label in (("quiet", "安静"), ("work", "工作"),
                                             ("paused", "暂停"), ("observation", "纯观赏"))
                   if modes.get(name)]
@@ -640,8 +843,9 @@ class SettingsWindow:
         if modes.get("paused") or modes.get("quiet"):
             details.append("间隔提醒暂停")
         elif modes.get("work"):
-            details.append("请检查休息间隔" if interval is None else
-                           f"休息间隔 {interval} 分钟" if interval else "未开启休息提醒")
+            warning = self.reminders.work_interval_warning(interval)
+            details.append(warning or ("请检查休息间隔" if interval is None else
+                                       f"休息间隔 {interval} 分钟" if interval else "未开启休息提醒"))
         if modes.get("observation"):
             details.append("从菜单栏恢复互动" if MACOS else "从托盘恢复互动")
         title = "应用后" if pending else "当前"

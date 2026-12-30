@@ -55,9 +55,17 @@ class ObservationTests(unittest.TestCase):
 
     def test_native_failure_rolls_back_and_does_not_claim_enabled(self):
         self.window.tray = SimpleNamespace(ready=True, drain=lambda: [], stop=lambda: None)
-        with patch("lulu_pet.window_styles.set_passthrough", side_effect=[OSError("denied"), None]):
+        attempts = []
+
+        def fail_once(root, enabled):
+            attempts.append(enabled)
+            if len(attempts) == 1:
+                raise OSError("denied")
+
+        with patch("lulu_pet.window_styles.set_passthrough", new=fail_once):
             with self.assertLogs("lulu_pet.pet_window", level="ERROR"):
                 self.window._set_observation(True)
+        self.assertEqual(attempts, [True, False])
         self.assertFalse(self.window.observation)
         self.assertFalse(self.window.observation_var.get())
 

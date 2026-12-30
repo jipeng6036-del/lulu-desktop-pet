@@ -87,6 +87,144 @@ class WorkFeelWindowTests(unittest.TestCase):
         self.assertEqual(self.window.companion.action, Action.WAKE)
         self.assertEqual(self.window.companion.wake_into, Action.PET)
 
+    def start_nap_touch(self):
+        w = self.window
+        w.state = replace(w.state, work_mode=True)
+        w.companion = begin(w.companion, Action.WORK_NAP, 10)
+        with patch("time.monotonic", return_value=12):
+            w._show_current_frame()
+            w._on_press(self.event(96, 75))
+        self.assertEqual(w.companion.wake_into, Action.PET)
+        return w.companion.started_at + w.companion.wake_duration
+
+    def test_still_holding_after_wakeup_hands_over_to_a_live_head_stroke(self):
+        w = self.window
+        end = self.start_nap_touch()
+        self.tick(end-.02)
+        self.assertEqual(w.companion.action, Action.WAKE)
+        self.tick(end+.02)
+        self.assertEqual(w.companion.action, Action.PET)
+        self.assertIsNotNone(w.live_touch.contact)
+        self.assertTrue(w.companion.touching_head)
+        for delay, x in ((.25, 88), (.61, 105)):
+            with patch("time.monotonic", return_value=end+delay):
+                w._on_drag(self.event(x, 75))
+                w._show_current_frame()
+        with patch("time.monotonic", return_value=end+.8):
+            w._on_release(self.event(105, 75))
+        self.assertEqual(w.companion.action, Action.WORK_CUDDLE)
+        self.assertEqual(w.bond.pets, 1)
+        self.assertIsNone(w.live_touch.contact)
+
+    def test_release_can_beat_the_wakeup_poll_without_losing_a_long_hold(self):
+        w = self.window
+        w.gemini_var.set(True)
+        end = self.start_nap_touch()
+        with patch("time.monotonic", return_value=end+.45):
+            w._on_release(self.event(96, 75))
+        self.assertEqual(w.companion.action, Action.WORK_CUDDLE)
+        self.assertFalse(w.companion.touching_head)
+        films = []
+        after = []
+        for i in range(90):
+            self.tick(end+.45+i/30)
+            if w.animator.live_film_token:
+                films.append(w.live_touch.pose)
+            elif films and w.animator.dense_token:
+                after.append(w.animator.dense_token)
+        self.assertGreater(len(films), 35)
+        self.assertGreater(max(pose.relax for pose in films), .85)
+        self.assertGreater(max(pose.film_weight for pose in films), .8)
+        self.assertLessEqual(films[0].film_frame, 2)
+        self.assertGreaterEqual(films[-1].film_frame, 41)
+        self.assertFalse({"touch-nuzzle", "gemini-nuzzle-release"} & {name for name, _ in after})
+        self.assertEqual(w.companion.action, Action.NONE)
+
+    def test_early_release_after_waking_eases_into_the_classic_nuzzle(self):
+        w = self.window
+        w.gemini_var.set(False)
+        end = self.start_nap_touch()
+        self.tick(end+.01)
+        self.tick(end+.06)
+        current = w.live_touch.pose
+        with patch("time.monotonic", return_value=end+.07):
+            w._on_release(self.event(96, 75))
+        self.assertEqual(w.companion.action, Action.WORK_CUDDLE)
+        poses = []
+        # Allow the final wake frames to land before the contact starts.
+        for i in range(45):
+            self.tick(end+.07+i/30)
+            poses.append(w.live_touch.pose)
+        self.assertEqual(poses[0], current)
+        self.assertGreater(max(p.relax for p in poses), .85)
+        self.assertLess(max(abs(a.relax-b.relax) for a, b in zip(poses, poses[1:])), .24)
+        self.assertTrue(all(p.film_weight == 0 for p in poses))
+
+    def test_normal_wake_release_cannot_reuse_the_preceding_stroke(self):
+        w = self.window
+        w.state = replace(w.state, work_mode=False)
+        w.animator.last_pet_age = 1.5
+        w.companion = begin(w.companion, Action.SLEEP, 10)
+        with patch("time.monotonic", return_value=10.4):
+            w._show_current_frame()
+            w._on_press(self.event(96, 75))
+        end = w.companion.started_at + w.companion.wake_duration
+        self.assertEqual(w.companion.wake_into, Action.PET)
+        with patch("time.monotonic", return_value=end+.01):
+            w._on_release(self.event(96, 75))
+        self.assertEqual(w.companion.action, Action.RELEASE)
+        self.assertEqual(w.animator.pet_release_from, 0)
+        self.assertNotEqual(w.animator.dense_token[0], "touch-relax-exit")
+
+    def test_short_tap_during_wakeup_waits_to_release(self):
+        w = self.window
+        end = self.start_nap_touch()
+        with patch("time.monotonic", return_value=12.12):
+            w._on_release(self.event(96, 75))
+        self.assertEqual(w.companion.wake_into, Action.RELEASE)
+        self.tick(end+.04)
+        self.assertEqual(w.companion.action, Action.RELEASE)
+        self.assertIsNone(w.live_touch.contact)
+        self.assertEqual(w.bond.pets, 0)
+
+    def test_a_cancelled_hold_never_starts_a_nuzzle_after_wakeup(self):
+        w = self.window
+        end = self.start_nap_touch()
+        self.tick(end+.05)
+        with patch("time.monotonic", return_value=end+1.7):
+            w._cancel_pointer_press()
+        self.assertNotIn(w.companion.action, {Action.CUDDLE, Action.WORK_CUDDLE})
+        self.assertIsNone(w.live_touch.contact)
+        self.assertEqual(w.bond.pets, 0)
+
+    def test_dragging_after_waking_cancels_the_held_pet(self):
+        w = self.window
+        end = self.start_nap_touch()
+        self.tick(end+.02)
+        event = self.event(155, 85)
+        with patch("time.monotonic", return_value=end+.3):
+            w._on_drag(event)
+            self.assertTrue(w.drag_active)
+            self.assertIsNone(w.live_touch.contact)
+            w._on_release(event)
+        self.assertEqual(w.companion.action, Action.NONE)
+        self.assertIsNone(w.companion.wake_touch_at)
+        self.assertEqual(w.bond.pets, 0)
+
+    def test_paused_nap_uses_frozen_pose_for_the_next_menu_touch(self):
+        w = self.window
+        w.state = replace(w.state, work_mode=True)
+        w.companion = begin(w.companion, Action.WORK_NAP, 10)
+        with patch("time.monotonic", return_value=12):
+            w._show_current_frame()
+            w.paused_var.set(True)
+            w._toggle_paused()
+        with patch("time.monotonic", return_value=20):
+            w._pat_from_menu()
+        self.assertEqual(w.companion.action, Action.WAKE)
+        self.assertEqual(w.companion.wake_into, Action.PET)
+        self.assertFalse(w.state.paused)
+
     def test_menu_during_work_nap_wake_finishes_the_displayed_stretch(self):
         self.window.state = replace(self.window.state, work_mode=True)
         self.window.companion = begin(self.window.companion, Action.WORK_NAP, 10)
@@ -97,6 +235,78 @@ class WorkFeelWindowTests(unittest.TestCase):
             self.window._hat_from_menu()
         self.assertEqual(self.window.companion.action, Action.HAT)
         self.assertEqual(self.window.animator.gesture_exit.segments, ((clip, index, 47),))
+
+    def test_menu_pat_after_pausing_a_stretch_joins_without_waiting_again(self):
+        w = self.window
+        w.state = replace(w.state, work_mode=True)
+        w.companion = begin(w.companion, Action.WORK_STRETCH, 10)
+        with patch("time.monotonic", return_value=10.7):
+            w._show_current_frame()
+            w.paused_var.set(True)
+            w._toggle_paused()
+        with patch("time.monotonic", return_value=70.7):
+            w._pat_from_menu()
+        self.assertEqual(w.companion.action, Action.PET)
+        self.assertFalse(w.state.paused)
+        self.assertLess(w.animator.exit_finishes_at, 74)
+        self.assertLess(w.companion.started_at, 74)
+        self.tick(74)
+        self.assertFalse(w.animator.exit_segments)
+
+    def test_manual_twenty_second_rest_during_work_nap_has_a_deadline(self):
+        w = self.window
+        w.state = replace(w.state, work_mode=True)
+        w.companion = begin(w.companion, Action.WORK_NAP, 10)
+        with patch("time.monotonic", return_value=12):
+            w._show_current_frame()
+            w.paused_var.set(True)
+            w._toggle_paused()
+        with patch("time.monotonic", return_value=42):
+            w._rest_from_menu()
+        self.assertEqual(w.companion.action, Action.SLEEP)
+        self.assertEqual(w.companion.sleep_until, 62)
+        self.tick(61.9)
+        self.assertEqual(w.companion.action, Action.SLEEP)
+        self.tick(62.1)
+        self.assertEqual(w.companion.action, Action.WAKE)
+
+    def test_opening_settings_during_a_work_nap_does_not_turn_it_into_permanent_sleep(self):
+        w = self.window
+        w.state = replace(w.state, work_mode=True)
+        w.companion = begin(w.companion, Action.WORK_NAP, 10)
+        with patch("time.monotonic", return_value=12):
+            w._show_current_frame()
+            shown = w.animator.dense_token
+            w._open_settings("companion")
+            self.assertEqual(w.animator.sleep_family, "work-nap")
+            self.assertEqual(w.animator.dense_token, shown)
+            w.settings_window.close()
+        self.tick(16.4)
+        self.assertEqual(w.animator.dense_token[0], "work-nap-wake")
+        self.tick(18.5)
+        self.assertEqual(w.companion.action, Action.NONE)
+        self.tick(20)
+        self.assertEqual(w.companion.action, Action.NONE)
+
+    def test_tapping_the_head_after_pausing_a_cuddle_has_only_one_pause(self):
+        w = self.window
+        w.companion = begin(w.companion, Action.CUDDLE, 12)
+        with patch("time.monotonic", return_value=12.4):
+            w._show_current_frame()
+            self.assertEqual(w.animator.dense_token[0], "touch-nuzzle")
+            w.paused_var.set(True)
+            w._toggle_paused()
+        with patch("time.monotonic", return_value=42.4):
+            w._on_press(self.event(96, 75))
+        self.assertFalse(w.state.paused)
+        self.assertEqual(w.companion.action, Action.PET)
+        self.assertTrue(w.animator.exit_segments)
+        self.assertAlmostEqual(w.animator.exit_started_at, 42.4)
+        self.assertLess(w.companion.started_at, 44)
+        with patch("time.monotonic", return_value=42.45):
+            w._on_release(self.event(96, 75))
+        self.tick(44)
+        self.assertFalse(w.animator.exit_segments)
 
     def test_cup_wait_clicks_reply_instead_of_petting_or_feeding(self):
         for index, point in enumerate(((96, 75), (108, 139), (60, 145))):

@@ -53,6 +53,7 @@ class ToyWindow:
         self._dismiss_job = None
         self._dismiss_point = None
         self._move_native = None
+        self._requested_origin = None
         self._last_pointer = None
         self._drag_foreground = None
         self._native_capture = None
@@ -74,13 +75,14 @@ class ToyWindow:
         bind_escape(root, self.window, lambda event: on_cancel())
         self.window.bind("<Unmap>", self._unmap)
 
-    def show(self, center: Point, angle: float = 0.0, opacity: float = 1.0, *, floor: int | None = None) -> None:
+    def show(self, center: Point, angle: float = 0.0, opacity: float = 1.0, *,
+             floor: int | None = None, immediate: bool = False) -> None:
         image = self.rotation_frames[round(angle / (2 * pi) * len(self.rotation_frames)) % len(self.rotation_frames)]
-        self._show(center, image, opacity)
+        self._show(center, image, opacity, immediate=immediate)
         contact = Point(center.x, floor) if floor is not None and opacity >= .98 else None
         self._show_shadow(contact)
 
-    def _show(self, center: Point, image: tk.PhotoImage, opacity: float) -> None:
+    def _show(self, center: Point, image: tk.PhotoImage, opacity: float, *, immediate=False) -> None:
         if self.closed or self._dismiss_job is not None:
             return
         if self.retire_job is not None:
@@ -93,7 +95,7 @@ class ToyWindow:
         if image is not self.image:
             self.image = image
             self.label.configure(image=image)
-        self._place(center, immediate=self.dragging)
+        self._place(center, immediate=immediate or self.dragging)
         if not self.visible and self.window.master.state() != "withdrawn":
             try:
                 if self.owned:
@@ -143,23 +145,21 @@ class ToyWindow:
         self._clear_drag()
         self._show_shadow(None)
         self.retiring = True
-        start = self.opacity
-        started_at = perf_counter()
-        duration = 9 * .016
+        self.retire_job = self.window.after(16, self._fade, self.opacity, perf_counter())
 
-        def fade():
-            if self.closed or not self.retiring:
-                return
-            self.retire_job = None
-            progress = min(1.0, (perf_counter() - started_at) / duration)
-            self.opacity = start * (1 - progress)
-            self.window.attributes("-alpha", max(0, self.opacity))
-            if progress >= 1:
-                self.hide()
-            else:
-                remaining_ms = max(1, round(1000 * duration * (1 - progress)))
-                self.retire_job = self.window.after(min(16, remaining_ms), fade)
-        self.retire_job = self.window.after(16, fade)
+    def _fade(self, start, started_at):
+        if self.closed or not self.retiring:
+            return
+        self.retire_job = None
+        duration = 9 * .016
+        progress = min(1.0, (perf_counter() - started_at) / duration)
+        self.opacity = start * (1 - progress)
+        self.window.attributes("-alpha", max(0, self.opacity))
+        if progress >= 1:
+            self.hide()
+        else:
+            remaining_ms = max(1, round(1000 * duration * (1 - progress)))
+            self.retire_job = self.window.after(min(16, remaining_ms), self._fade, start, started_at)
 
     def close(self) -> None:
         if not self.closed:
@@ -225,12 +225,26 @@ class ToyWindow:
         if self.free_drag and self.dragging and self.visible:
             self._place(center, immediate=True)
 
+    def _painted(self, x, y):
+        if not (0 <= x < self.image.width() and 0 <= y < self.image.height()):
+            return False
+        return not self.label.tk.getboolean(self.label.tk.call(str(self.image), "transparency", "get", x, y))
+
+    def over_orange(self, point: Point | None) -> bool | None:
+        if (point is None or self.closed or self.retiring or self.dragging or not self.visible
+                or self._dismiss_job is not None or not self.label.winfo_viewable()):
+            return None
+        x, y = self.label.winfo_rootx(), self.label.winfo_rooty()
+        # Tk geometry is deferred. Until the visible label has caught up,
+        # neither the abandoned drag point nor the new position is a hit.
+        if self._requested_origin != (x, y):
+            return None
+        return self._painted(point.x-x, point.y-y)
+
     def _press(self, event: tk.Event) -> None:
         if self.closed or self.retiring or self.dragging or self._dismiss_job is not None:
             return
-        if not (0 <= event.x < self.image.width() and 0 <= event.y < self.image.height()):
-            return
-        if self.label.tk.getboolean(self.label.tk.call(str(self.image),"transparency","get",event.x,event.y)):
+        if not self._painted(event.x, event.y):
             return
         point = Point(event.x_root, event.y_root)
         if not self.on_grab(point) or self.closed:
@@ -283,16 +297,18 @@ class ToyWindow:
             if not self._follow_dismissed_drag():
                 self._finish_hiding()
             return
-        if self.dragging and self._native_capture is not None:
-            # A queued up can beat the next poll after another window takes
-            # capture. A normal up, however, already has no capture on Win32.
+        if self.dragging and self.free_drag and self._drag_job is not None:
+            # Tk's release can beat the poll that would have noticed a new
+            # foreground or a stolen capture. A normal up is uncaptured.
             native = native_mouse_state()
             if native is None:
-                # A successful poll can already have seen up. Honor the
-                # queued Tk point only while that same desktop is available.
-                lost = self._first_button_up is None or not desktop_available()
+                # Keep Tk's fallback when native sampling never started.
+                lost = self._saw_primary_down and (self._first_button_up is None or not desktop_available())
             else:
-                lost = native.primary_down and self._capture_lost(native.capture)
+                lost = (self._foreground_changed(native.foreground)
+                        or (native.primary_down or native.capture is not None)
+                        and self._capture_lost(native.capture))
+            lost = lost or self.label.grab_current() is not None
             if lost:
                 self._finish_drag(self._gesture)
                 return
@@ -433,6 +449,7 @@ class ToyWindow:
     def _place(self, center: Point, *, immediate: bool = False) -> None:
         width, height = self.image.width(), self.image.height()
         left, top = center.x - width // 2, center.y - height // 2
+        self._requested_origin = (left, top)
         if immediate and self._move_native is not None:
             try:
                 self._move_native(left, top)

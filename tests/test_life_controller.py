@@ -2,13 +2,31 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_desktop_window_v3 as desktop_tests
 from lulu_pet.companion import Action, Companion
-from lulu_pet.life_controller import LifeReminderController
-from lulu_pet.life_reminders import ReminderOptions
+from lulu_pet.life_controller import LifeReminderController, _countdown
+from lulu_pet.life_reminders import ReminderOptions, ReminderScheduler
 from lulu_pet.session_presence import SessionPresence
+
+
+class CountdownTests(unittest.TestCase):
+    def test_sleep_across_a_clock_precision_boundary_never_adds_a_display_second(self):
+        before = 100 + 2**-33 - 2**-42
+        after = 1_100_000 + 2**-32
+        elapsed = after-before
+        local = datetime(2026, 11, 3, 11)
+        wall = local.timestamp()
+        model = ReminderScheduler(before, wall, ReminderOptions(), rest_enabled=True, rest_minutes=50)
+        model.advance(before, wall, local, paused=True)
+        model.advance(after, wall+elapsed, local+timedelta(seconds=elapsed))
+        deadline = model.next_due("rest")
+        self.assertEqual(_countdown(model.remaining("rest", after)), "50:00")
+        self.assertEqual(_countdown(model.remaining("rest", after-.000001)), "50:01")
+        self.assertEqual(_countdown(model.remaining("rest", deadline-1e-8)), "00:01")
+        self.assertEqual(_countdown(model.remaining("rest", deadline)), "00:00")
+        self.assertEqual(model.next_due("rest"), deadline)
 
 
 class LifeControllerTests(unittest.TestCase):
@@ -19,7 +37,7 @@ class LifeControllerTests(unittest.TestCase):
     def prepare(self):
         self.wall = 1800000000
         # Button callbacks sample the wall clock between controlled ticks.
-        self.enterContext(patch("time.time", side_effect=lambda: self.wall + time.monotonic()))
+        self.enterContext(patch("time.time", new=lambda: self.wall + time.monotonic()))
         if getattr(self.window, "life", None):
             self.window.life.close()
         self.window.preferences = replace(self.window.preferences, life_reminders=ReminderOptions(water_minutes=1, toilet_minutes=1))
@@ -38,6 +56,24 @@ class LifeControllerTests(unittest.TestCase):
         self.tick(60)
         self.tick(62)
         return life
+
+    def test_pet_escape_collapses_light_snooze_then_dismisses_the_offer_without_quitting(self):
+        life = self.offer()
+        w = self.window
+        self.assertFalse(life.prompt.standard)
+        with patch("time.monotonic", return_value=63), patch.object(w, "close") as close:
+            life.prompt.snooze_buttons["water"].invoke()
+            w._on_escape(None)
+            close.assert_not_called()
+            self.assertIsNone(life.prompt.open_snooze)
+            self.assertEqual(life.model.pending, ("water", "toilet"))
+            self.assertTrue(life.prompt.visible)
+            self.assertTrue(life.respond("toilet", "done", life.model.offer_token))
+            w._on_escape(None)
+            close.assert_not_called()
+            self.assertTrue(life.away)
+            self.assertFalse(life.model.pending)
+            self.assertFalse(life.prompt.visible)
 
     def late_offer(self, minute, *, water=False, late=0):
         life = self.prepare()
@@ -163,6 +199,54 @@ class LifeControllerTests(unittest.TestCase):
         with patch("time.monotonic", return_value=now):
             self.window.life.tick(now, self.wall+now, self.origin+timedelta(seconds=now))
         self.root.update_idletasks()
+
+    def confirmed_departure_with_rest_remaining(self):
+        from lulu_pet.work_buddy import WorkBuddy
+
+        w = self.window
+        w.state = replace(w.state, work_mode=True)
+        w.work_buddy = WorkBuddy.new(0, 1)
+        w.break_var.set(1)
+        life = self.prepare()
+        self.origin = datetime(2026, 11, 30, 11, 58, 50)
+        self.wall = self.origin.timestamp()
+        life.model.last_wall = self.wall
+        life.model.configure(replace(life.model.options, water_enabled=False,
+                                     meal_enabled=True, meal_minute=720), 0)
+        for at in (0, 30, 60, 63):
+            self.local_tick(at)
+        self.assertTrue(life.prompt.visible)
+        with patch("time.monotonic", return_value=63.1):
+            life.prompt.buttons["toilet", "done"].invoke()
+        self.assertTrue(life.requested_away)
+        self.assertEqual(life.model.pending, ("rest",))
+        return life
+
+    def test_disabling_last_rest_row_from_menu_settles_before_deferred_meal(self):
+        life = self.confirmed_departure_with_rest_remaining()
+        token = life.model.offer_token
+        self.local_tick(70)
+        self.assertEqual(life.model.snapshot(70, self.wall+70).meal_calendar.state, "deferred")
+        with patch("time.monotonic", return_value=71):
+            self.window.reminders_menu.invoke("关闭提醒")
+        self.assertFalse(life.model.pending)
+        self.local_tick(71.1)
+        self.assertTrue(life.away)
+        self.assertFalse(life.offering)
+        self.assertEqual(life.model.offer_token, token)
+
+    def test_pausing_last_rest_row_from_menu_while_editing_honors_departure(self):
+        life = self.confirmed_departure_with_rest_remaining()
+        with patch("time.monotonic", return_value=64):
+            life.open_panel()
+            self.root.update()
+            self.window._sync_break_menu()
+            self.window.reminders_menu.invoke("暂停工作休息计时")
+        self.assertTrue(self.window.rest_pause_var.get())
+        self.assertFalse(life.model.pending)
+        self.local_tick(64.1)
+        self.assertTrue(life.away)
+        self.assertFalse(life.offering)
 
     def test_interval_end_and_meal_at_noon_honor_an_already_confirmed_departure(self):
         life = self.noon_offer()
@@ -361,7 +445,8 @@ class LifeControllerTests(unittest.TestCase):
         self.tick(60)
         self.tick(62)
         self.assertEqual(life.model.pending, ("water", "rest", "move"))
-        with patch("time.monotonic", return_value=62.2), patch.object(self.window, "_start_rest_now", wraps=self.window._start_rest_now) as rest:
+        with patch("time.monotonic", return_value=62.2), patch.object(
+                self.window, "_start_rest_now", new=Mock(wraps=self.window._start_rest_now)) as rest:
             life.prompt.buttons["rest", "done"].invoke()
             life.prompt.buttons["move", "done"].invoke()
             self.assertEqual(life.model.pending, ("water",))

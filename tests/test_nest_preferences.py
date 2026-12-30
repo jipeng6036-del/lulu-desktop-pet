@@ -27,7 +27,16 @@ class NestPreferencesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "settings.json"
             self.assertFalse(load_preferences(path).nest_enabled)
-            for values in ({"nest_enabled": "true"}, {"nest_position": [True, 5]}, {"nest_position": [1]}):
+            for values in ({"nest_enabled": "true"}, {"nest_position": [True, 5]}, {"nest_position": [1]},
+                           {"nest_source_percent": False}, {"nest_source_percent": 59},
+                           {"nest_source_percent": 141}, {"nest_source_percent": 100.0},
+                           {"nest_work_area": "1,2,3,4"}, {"nest_work_area": [100, 200]},
+                           {"nest_work_area": [0, 0, True, 600]}, {"nest_work_area": [0, 0, 0, 800]},
+                           {"nest_work_area": [0, 0, 640, -1]}, {"nest_work_area": [1_000_001, 0, 50, 20]}):
                 path.write_text(json.dumps({"version": 3, **values}))
                 with self.assertRaises(PreferencesError):
                     load_preferences(path)
+                invalid = path.read_bytes()
+                with self.assertRaises(PreferencesError):
+                    save_preferences(path, Preferences())
+                self.assertEqual(path.read_bytes(), invalid)

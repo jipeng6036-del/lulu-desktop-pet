@@ -346,10 +346,17 @@ class ReminderScheduler:
 
     def remaining(self, kind, now):
         due = self.next_due(kind)
-        if due is not None and self.interval_restart_pending:
+        if due is None:
+            return None
+        if self.interval_restart_pending:
             return self.periods()[kind]
         base = self.interval_time(now)
-        return None if due is None else max(0, due-base)
+        seconds = max(0, due-base)
+        # Across a change in clock precision, (base + 3000) - base can
+        # round just above 3000 and show 50:01. Restore whole seconds only
+        # when adding them back gives the exact same scheduled deadline.
+        whole = round(seconds)
+        return whole if whole > 0 and base + whole == due else seconds
 
     def _shift(self, delta):
         self._due = {kind: due+delta for kind, due in self._due.items()}

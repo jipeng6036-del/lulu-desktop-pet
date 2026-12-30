@@ -89,7 +89,7 @@ class DanceWindowTests(unittest.TestCase):
         x = self.window.label.winfo_rootx() + 50
         y = self.window.label.winfo_rooty() + 80
         before = session.advance(100.62)
-        with patch("lulu_pet.pet_window.desktop_pointer", return_value=Point(x, y)):
+        with patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(x, y)):
             with patch.object(self.window.menu, "winfo_ismapped", return_value=False):
                 with patch("lulu_pet.pet_window.time.monotonic", return_value=100.62):
                     self.window._advance_motion()

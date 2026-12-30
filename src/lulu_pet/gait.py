@@ -1,10 +1,18 @@
 """Select authored turn and stride poses without resetting the feet on a reversal."""
 from math import hypot, tau
 from lulu_pet.clip_library import ClipLibrary, PAGE_CACHE_LIMIT
+from lulu_pet.desktop_image import ALPHA_TABLE
 
 TURN_FRAMES=13
 PHASES=18
 LEVELS=5
+
+# Stable contact spans in the two authored walks. On crossed or airborne
+# frames the lowest alpha pixel can belong to a different foot entirely.
+STROLL_CONTACTS = {
+    "gait-left": ((0, 3, 56, 105), (9, 14, 91, 136)),
+    "gait-right": ((0, 6, 48, 116), (9, 12, 95, 144)),
+}
 
 
 def gait_index(yaw, phase, stride=None):
@@ -42,6 +50,31 @@ class GaitPlayer:
         self.last_plant_position=None
         self.pelvis=(0.,0.)
         self.plant_at=None
+
+    def stroll_foot_patch(self, token, image, window_x):
+        name, index = token
+        if index >= TURN_FRAMES:
+            phase = (index-TURN_FRAMES) % PHASES
+            for first, last, left, right in STROLL_CONTACTS.get(name, ()):
+                if not first <= phase <= last:
+                    continue
+                band = image.crop((left, 182, right, 188)).getchannel("A").point(ALPHA_TABLE)
+                box = band.getbbox()
+                if box is None:
+                    break
+                x = left + (box[0]+box[2]-1)/2
+                key = ("stroll", name, first)
+                if self.contact_key != key:
+                    self.clear_contact()
+                    self.contact_key = key
+                    self.contact_origin = window_x+x, 182
+                    return None
+                dx = max(-6., min(6., self.contact_origin[0]-window_x-x))
+                if abs(dx) < .1:
+                    return None
+                return (x, 182), (dx, 0), (14, 9), (34, 31)
+        self.clear_contact()
+        return None
 
     def planted_offset(self, token, position, now):
         name,index=token

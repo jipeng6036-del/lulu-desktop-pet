@@ -2,7 +2,7 @@ from dataclasses import replace
 from pathlib import Path
 import tkinter as tk
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from lulu_pet.displays import DesktopRegion, Display, Rect
 from lulu_pet.life_reminders import ReminderOptions
@@ -30,6 +30,29 @@ class ClockTextTests(TestCase):
 
 
 class CompactSettingsTests(TestCase):
+    def test_draft_and_revert_message_fit_the_actual_footer_at_intermediate_widths(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        scale = root.tk.call("tk", "scaling")
+        self.addCleanup(root.tk.call, "tk", "scaling", scale)
+        root.tk.call("tk", "scaling", 1.5*96/72)
+        root.overrideredirect(True)
+        root.geometry("196x218+64+40")
+        root.update()
+        area = region_for("main", width=480, height=420, scale=1.5)
+        s = SettingsWindow(root, area, 100, "main", True, False, Mock(), initial_page="companion")
+        self.addCleanup(s.close)
+        root.update()
+        for width in (480, 470, 500, 520, 735, 480):
+            with self.subTest(width=width):
+                s.update_displays(region_for("main", width=width, height=420, scale=1.5), "main")
+                for change in (lambda: s.size_var.set(120), s.revert):
+                    change()
+                    root.update()
+                    self.assertTrue(s.message.cget("text"))
+                    self.assertLessEqual(s.message.winfo_reqheight(), s.message.winfo_height())
+                    self.assertLessEqual(s.close_button.winfo_rooty()+s.close_button.winfo_height(), 420)
+
     def test_save_warning_and_monitor_changes_keep_size_presets_visible_and_restore_the_preview(self):
         root = tk.Tk()
         self.addCleanup(root.destroy)
@@ -268,6 +291,124 @@ class CompactSettingsTests(TestCase):
                     s.close()
                     root.update()
 
+    def test_narrow_work_area_keeps_window_tabs_and_actions_inside_the_screen(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        base = root.tk.call("tk", "scaling")
+        self.addCleanup(root.tk.call, "tk", "scaling", base)
+        root.overrideredirect(True)
+        root.geometry("192x208+120+140")
+        root.update()
+        for scale, width, height, boundary in ((1, 355, 486, 383), (1.75, 360, 420, 407),
+                                               (2, 390, 375, 443), (2.8, 522, 630, 587)):
+            with self.subTest(scale=scale):
+                root.tk.call("tk", "scaling", scale*96/72)
+                area = region_for("small", width=width, height=height, scale=scale)
+                s = SettingsWindow(root, area, 100, "small", True, False, Mock(), on_story=Mock(),
+                                   on_preview=Mock(), on_modes=Mock(), initial_page="companion",
+                                   modes=dict(chase=True, quiet=False, work=False, paused=False, observation=False),
+                                   asset_root=Path(__file__).resolve().parents[1] / "assets" / "lulu")
+                try:
+                    s.size_var.set(120)
+                    root.update()
+                    for widget in (s.window, s.notebook, s.close_button, s.apply_button, s.revert_button):
+                        self.assertGreaterEqual(widget.winfo_rootx(), 0)
+                        self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(), width)
+                        self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(), height)
+                    p = s.reminders
+                    for name, page in s.pages.items():
+                        s.select_page(name)
+                        root.update()
+                        self.assertFalse(page.horizontal.winfo_ismapped(), name)
+                        if name == "appearance":
+                            preview = s.size_preview
+                            for btn in s.size_buttons.values():
+                                btn.invoke()
+                                root.update()
+                                self.assertLessEqual(preview.bbox("all")[2], preview.winfo_width())
+                    p.extra_enabled["meal"].set(True)
+                    p.day_presets["meal", "周一至周五"].invoke()
+                    for index in (0, 1, 2):
+                        p.notebook.select(index)
+                        root.update()
+                        self.assertFalse(s.pages["reminders"].horizontal.winfo_ismapped())
+                    for day in p.calendar_days["meal"]:
+                        button = p.inputs[str(day)][1]
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertLessEqual(button.winfo_rootx()+button.winfo_width(), width)
+                    self.assertEqual(p._days("meal"), (0, 1, 2, 3, 4))
+                    for hint in p.date_hints.values():
+                        self.assertLessEqual(hint.winfo_reqheight(), s.line+4)
+                    for target in (region_for("small", width=2100, height=1350, scale=scale),
+                                   region_for("small", width=boundary, height=height, scale=scale), area):
+                        s.update_displays(target, "small")
+                        root.update()
+                        self.assertEqual(s.size_var.get(), 140)
+                        self.assertEqual(p._days("meal"), (0, 1, 2, 3, 4))
+                        for name in s.pages:
+                            s.select_page(name)
+                            root.update()
+                            self.assertFalse(s.pages[name].horizontal.winfo_ismapped(), name)
+                        self.assertEqual(s.body_font.actual("size"), 11)
+                finally:
+                    s.close()
+                    root.update()
+
+    def test_widening_past_the_preset_breakpoint_never_splits_a_fitting_week(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        base = root.tk.call("tk", "scaling")
+        self.addCleanup(root.tk.call, "tk", "scaling", base)
+        root.overrideredirect(True)
+        root.update()
+        for scale, small, large in ((1.25, 408, 437), (1.5, 480, 509)):
+            with self.subTest(scale=scale):
+                root.tk.call("tk", "scaling", scale*96/72)
+                area = region_for("main", width=large, height=650, scale=scale)
+                s = SettingsWindow(root, area, 100, "main", True, False, Mock(), initial_page="reminders")
+                try:
+                    p = s.reminders
+                    p.notebook.select(2)
+                    for width in (large, small, large):
+                        s.update_displays(region_for("main", width=width, height=650, scale=scale), "main")
+                        root.update()
+                        days = [p.inputs[str(day)][1] for day in p.calendar_days["meal"]]
+                        self.assertEqual(len({b.winfo_rooty() for b in days}), 1, width)
+                        self.assertFalse(s.pages["reminders"].horizontal.winfo_ismapped())
+                finally:
+                    s.close()
+                    root.update()
+
+    def test_short_overview_shows_a_whole_first_action_and_its_undo_at_the_top(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        base = root.tk.call("tk", "scaling")
+        self.addCleanup(root.tk.call, "tk", "scaling", base)
+        root.tk.call("tk", "scaling", 2*96/72)
+        root.overrideredirect(True)
+        root.update()
+        short = region_for("main", width=390, height=375, scale=2.)
+        s = SettingsWindow(root, short, 100, "main", True, False, Mock(), initial_page="reminders")
+        self.addCleanup(s.close)
+        s.size_var.set(120)
+        p = s.reminders
+        page = s.pages["reminders"]
+        edge = region_for("main", width=415, height=455, scale=2.)
+        tall = region_for("main", width=390, height=750, scale=2.)
+        for area, pending in ((short, False), (tall, False), (edge, True), (short, False)):
+            s.update_displays(area, "main")
+            s.set_save_pending(pending)
+            for undo in (None, "water"):
+                p.update_status("", {"water": "240:00 · 明天 03:15"}, undo_kind=undo)
+                root.update()
+                button = (p.undo_buttons if undo else p.done_buttons)["water"]
+                for control in (button, p.edit_buttons["water"], p.preview_button):
+                    self.assertTrue(control.winfo_ismapped())
+                    y = control.winfo_rooty()-page.canvas.winfo_rooty()
+                    self.assertGreaterEqual(y, 0)
+                    self.assertLessEqual(y+control.winfo_height(), page.canvas.winfo_height())
+                self.assertFalse(page.horizontal.winfo_ismapped())
+
     def test_portrait_and_high_scale_layouts_keep_fields_and_errors_in_view(self):
         for scale, width, height in ((1.5, 520, 780), (2, 450, 535), (2, 520, 660), (2, 640, 490),
                                      (2, 768, 1280), (2, 920, 1100)):
@@ -379,6 +520,162 @@ class SettingsInteractionTests(TestCase):
         self.panel = self.settings.reminders
         self.settings.window.focus_force()
         self.root.update()
+
+    def test_a_held_button_key_cannot_select_a_preset_or_mute_after_switching_pages(self):
+        s, p = self.settings, self.panel
+        for key in ("space", "Return"):
+            with self.subTest(key=key):
+                calls = []
+                mute = p.mute_buttons[30]
+                mute.configure(command=lambda: calls.append(30))
+                s.select_page("appearance")
+                self.root.update()
+                preset, other = s.size_buttons[80], s.size_buttons[140]
+                preset.focus_force()
+                self.root.update()
+                preset.event_generate("<KeyPress-"+key+">")
+                self.root.update()
+                self.assertEqual(s.size_var.get(), 80)
+                other.focus_force()
+                self.root.update()
+                other.event_generate("<KeyPress-"+key+">")
+                self.root.update()
+                self.assertEqual(s.size_var.get(), 80)
+                s.select_page("reminders")
+                self.root.update()
+                mute.focus_force()
+                self.root.update()
+                mute.event_generate("<KeyPress-"+key+">")
+                mute.event_generate("<KeyRelease-"+key+">")
+                self.root.update()
+                self.assertEqual(calls, [])
+                mute.event_generate("<KeyPress-"+key+">")
+                mute.event_generate("<KeyRelease-"+key+">")
+                self.root.update()
+                self.assertEqual(calls, [30])
+
+    def test_mapped_pages_repaint_once_before_the_tab_notification_and_close_retires_the_job(self):
+        s = self.settings
+        if s.window.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Windows child painting")
+        painted = []
+        with patch("lulu_pet.settings_window.repaint_overlay", new=lambda _: painted.append(s.notebook.select())):
+            for index, name in enumerate(("companion", "reminders", "appearance"), 1):
+                s.select_page(name)
+                self.root.update_idletasks()
+                self.assertEqual(len(painted), index)
+                self.assertEqual(painted[-1], str(s.pages[name]))
+                self.root.update()
+            self.assertEqual(len(painted), 3)
+            s.select_page("appearance")
+            s.size_var.set(120)
+            self.root.update()
+            self.assertEqual(len(painted), 3)
+            s.select_page("reminders")
+            s.select_page("companion")
+            self.root.update()
+            self.assertEqual(len(painted), 4)
+            self.assertEqual(painted[-1], str(s.pages["companion"]))
+            self.assertIsNone(s._tab_paint_job)
+            s._page_mapped(None)
+            job = s._tab_paint_job
+            self.assertIsNotNone(job)
+            s.close()
+            self.assertNotIn(job, self.root.tk.call("after", "info"))
+            self.root.update()
+            self.assertEqual(len(painted), 4)
+
+    def test_a_page_selected_during_the_first_presentation_also_paints(self):
+        if self.root.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Windows child painting")
+        from lulu_pet.window_styles import repaint_overlay
+        seen = []
+        def hold(window, *, revision):
+            def reveal():
+                seen.append(s.notebook.nametowidget(s.notebook.select()).winfo_ismapped())
+                return False
+            return reveal
+
+        with (patch("lulu_pet.settings_window.defer_window_visibility", new=hold),
+              patch("lulu_pet.settings_window.repaint_overlay", wraps=repaint_overlay) as paint):
+            s = SettingsWindow(self.root, region_for("main"), 100, "main", True, False, Mock())
+            self.addCleanup(s.close)
+            self.assertIsNotNone(s._reveal_job)
+            s.select_page("companion")
+            self.root.update_idletasks()
+            self.root.update()
+            self.assertTrue(seen and all(seen))
+            self.assertIsNotNone(s._reveal)
+            self.assertIsNone(s._tab_paint_job)
+            paint.reset_mock()
+            s.select_page("reminders")
+            self.root.update_idletasks()
+            paint.assert_called_once_with(s.window)
+            self.assertIsNotNone(s._reveal)
+            self.assertTrue(all(seen))
+
+    def test_first_paint_ignores_retired_map_events_and_has_a_bounded_fallback(self):
+        if self.root.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Windows child painting")
+        reveal = Mock(return_value=True)
+        with patch("lulu_pet.settings_window.defer_window_visibility", return_value=reveal):
+            s = SettingsWindow(self.root, region_for("main"), 100, "main", True, False, Mock())
+        self.addCleanup(s.close)
+        page = s.pages["appearance"]
+        with (patch.object(page, "winfo_ismapped", return_value=False),
+              patch("lulu_pet.settings_window.repaint_overlay") as paint):
+            self.root.update_idletasks()
+            self.assertTrue(s._waiting_for_map)
+            pending = s._reveal_job
+            s._page_mapped(Mock(widget=s.pages["reminders"]))
+            self.assertEqual(s._reveal_job, pending)
+            self.assertTrue(s._waiting_for_map)
+            paint.assert_not_called()
+            reveal.assert_not_called()
+            self.root.after(500, self.root.quit)
+            self.root.mainloop()
+            reveal.assert_called_once_with()
+            self.assertIsNone(s._reveal_job)
+            self.assertFalse(s._waiting_for_map)
+            self.assertIsNone(s._reveal)
+
+    def test_extra_redraw_failure_does_not_close_the_reminder_form(self):
+        s = self.settings
+        if s.window.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Windows child painting")
+        s.size_var.set(120)
+        attempts = []
+
+        def fail_redraw(_window):
+            attempts.append(1)
+            raise OSError("redraw failed")
+
+        with patch("lulu_pet.settings_window.repaint_overlay", new=fail_redraw):
+            s.select_page("reminders")
+            self.root.update()
+            self.assertEqual(attempts, [1])
+        self.assertTrue(s.window.winfo_viewable())
+        self.assertTrue(s.dirty)
+        self.assertEqual(s.size_var.get(), 120)
+
+    def test_holding_space_on_a_checkbutton_toggles_once_until_release(self):
+        s, p = self.settings, self.panel
+        s.select_page("reminders")
+        p.notebook.select(1)
+        self.root.update()
+        box = p.weekday_check
+        original = bool(p.weekdays.get())
+        box.focus_force()
+        self.root.update()
+        for _ in range(4):
+            box.event_generate("<KeyPress-space>")
+            self.root.update()
+        self.assertEqual(bool(p.weekdays.get()), not original)
+        box.event_generate("<KeyRelease-space>")
+        box.event_generate("<KeyPress-space>")
+        box.event_generate("<KeyRelease-space>")
+        self.root.update()
+        self.assertEqual(bool(p.weekdays.get()), original)
 
     def test_apply_shortcut_wins_over_overview_buttons_and_waits_for_key_up(self):
         s, p = self.settings, self.panel

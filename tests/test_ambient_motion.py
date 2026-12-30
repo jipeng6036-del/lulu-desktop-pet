@@ -174,7 +174,7 @@ class ManualCursorChaseTests(unittest.TestCase):
         self.assertEqual(self.window.state.mood, PetMood.CHASE)
         self.assertAlmostEqual(self.window.state.last_interaction_at, 100.1)
         phases = set()
-        with patch("lulu_pet.pet_window.desktop_pointer", return_value=Point(385, 379)):
+        with patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(385, 379)):
             for tick in range(1, 165):
                 with patch("time.monotonic", return_value=100.1 + tick / 30):
                     if tick % 3 == 0:

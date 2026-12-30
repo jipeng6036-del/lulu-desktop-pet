@@ -13,6 +13,50 @@ class RestWindowTests(unittest.TestCase):
     tearDown = desktop_tests.DesktopWindowV3Tests.tearDown
     event = desktop_tests.DesktopWindowV3Tests.event
 
+    def test_break_menu_matches_active_rest_and_mute_state_each_time_it_opens(self):
+        from lulu_pet.context_menu import _rows
+
+        w = self.window
+
+        def enabled(label):
+            return next(row.enabled for row in _rows(w.reminders_menu) if row.label == label)
+
+        w.state = replace(w.state, work_mode=False)
+        self.assertTrue(enabled("现在一起休息"))
+        self.assertFalse(enabled("暂停工作休息计时"))
+        self.assertFalse(enabled("结束免打扰"))
+        with patch("time.time", return_value=200):
+            w.life.model.muted_until = 201
+            self.assertTrue(enabled("结束免打扰"))
+            w.life.model.muted_until = 200
+            self.assertFalse(enabled("结束免打扰"))
+        w._start_rest_now()
+        self.assertFalse(enabled("现在一起休息"))
+        self.assertTrue(enabled("暂停当前休息"))
+        w.reminders_menu.invoke("暂停当前休息")
+        self.assertTrue(enabled("当前休息已暂停（继续）"))
+        w.reminders_menu.invoke("当前休息已暂停（继续）")
+        self.assertTrue(enabled("暂停当前休息"))
+        w._on_rest_choice("end")
+        w._start_rest_now(work_break=False)
+        self.assertFalse(enabled("暂停工作休息计时"))
+
+    def test_break_menu_keeps_pause_available_for_a_scheduled_work_interval(self):
+        from lulu_pet.context_menu import _rows
+
+        w = self.window
+        w.state = replace(w.state, work_mode=True)
+        w.work_buddy = WorkBuddy.new(w._now(), 25)
+        row = next(r for r in _rows(w.reminders_menu) if r.label == "暂停工作休息计时")
+        self.assertTrue(row.enabled)
+        w.reminders_menu.invoke(row.index)
+        self.assertTrue(w.rest_pause_var.get())
+        row = list(_rows(w.reminders_menu))[row.index]
+        self.assertTrue(row.enabled and row.checked)
+        self.assertEqual(row.label, "工作休息计时已暂停（继续）")
+        w.reminders_menu.invoke(row.index)
+        self.assertFalse(w.rest_pause_var.get())
+
     def invite(self):
         self.window.work_buddy = WorkBuddy.new(100, 50)
         self.window.rest_session.invite(100)
@@ -32,6 +76,20 @@ class RestWindowTests(unittest.TestCase):
         with patch("lulu_pet.pet_window.time.monotonic", return_value=107):
             controls.buttons[1].invoke()
         self.assertEqual(self.window.work_buddy.next_break_at, 706)
+
+    def test_escape_dismisses_an_unanswered_invitation_but_native_close_still_quits(self):
+        self.invite()
+        w = self.window
+        with patch("time.monotonic", return_value=106), patch.object(w, "close") as close:
+            w._on_escape(None)
+            close.assert_not_called()
+            self.assertFalse(w.rest_window.visible)
+            self.assertEqual(w.rest_session.phase, RestPhase.IDLE)
+            self.assertEqual(w.companion.action, Action.REST_CLOSE)
+            w._start_rest_now()
+            self.assertTrue(w.rest_window.visible)
+            w._on_close(None)
+            close.assert_called_once_with()
 
     def test_start_stretch_settle_pause_resume_and_finish(self):
         self.invite()

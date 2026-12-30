@@ -45,7 +45,7 @@ class GazePresentationTests(unittest.TestCase):
         root.update_idletasks()
         x = self.pet.label.winfo_rootx() + round(root.winfo_width() / 2 + 140 * self.pet.render_scale)
         y = self.pet.label.winfo_rooty() + round(root.winfo_height() * 0.36)
-        with patch("lulu_pet.pet_window.desktop_pointer", return_value=Point(x, y)):
+        with patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: Point(x, y)):
             for tick in range(1, 16):
                 with patch("time.monotonic", return_value=100 + tick / 30):
                     self.pet._advance_motion()

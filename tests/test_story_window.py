@@ -1,6 +1,6 @@
 from dataclasses import replace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_desktop_window_v3 as desktop_tests
 from lulu_pet.companion import Action, CUP_STORY_ACTIONS, begin
@@ -21,7 +21,7 @@ class StoryWindowTests(unittest.TestCase):
 
     def test_cup_tool_selection_paints_only_the_cup_and_escape_returns_without_happy_wave(self):
         with patch("time.monotonic", return_value=10), patch.object(
-            self.window, "_show_current_frame", wraps=self.window._show_current_frame
+            self.window, "_show_current_frame", new=Mock(wraps=self.window._show_current_frame)
         ) as paint:
             self.window._start_cup_story()
         self.assertEqual(paint.call_count, 1)
@@ -77,6 +77,66 @@ class StoryWindowTests(unittest.TestCase):
         self.assertEqual(self.window.companion.action, Action.WATER_THANKS)
         self.tick(16.3)
         self.assertNotIn(self.window.companion.action, CUP_STORY_ACTIONS)
+
+    def _check_escape_during_cup_ending(self, answer, at, action):
+        w = self.window
+        with patch("time.monotonic", return_value=10):
+            w._start_cup_story()
+        self.tick(13.7)
+        if answer:
+            with patch("time.monotonic", return_value=13.8):
+                w._on_press(self.event(108, 139))
+                w._on_release(self.event(108, 139))
+        self.tick(at)
+        self.assertEqual(w.companion.action, action)
+        with patch.object(w, "close") as close, patch("time.monotonic", return_value=at):
+            w._on_escape(None)
+            close.assert_not_called()
+        self.assertEqual(w.companion.action, Action.NONE)
+        self.assertFalse(w.story_manual)
+        self.assertFalse(w.companion.after)
+        self.tick(at+3)
+        self.assertNotIn(w.companion.action, CUP_STORY_ACTIONS | {Action.WATER_THANKS, Action.REST_CLOSE})
+
+    def test_escape_during_cup_thanks_does_not_exit(self):
+        self._check_escape_during_cup_ending(True, 14.3, Action.WATER_THANKS)
+
+    def test_escape_during_paused_cup_thanks_stows_it_without_a_second_pause(self):
+        w = self.window
+        with patch("time.monotonic", return_value=10):
+            w._start_cup_story()
+        self.tick(13.7)
+        with patch("time.monotonic", return_value=13.8):
+            w._on_press(self.event(108, 139))
+            w._on_release(self.event(108, 139))
+        self.tick(14.3)
+        with patch("time.monotonic", return_value=14.3):
+            w.paused_var.set(True)
+            w._toggle_paused()
+        self.assertEqual(w.companion.action, Action.WATER_THANKS)
+        with patch("time.monotonic", return_value=44.3):
+            w._on_escape(None)
+        self.assertFalse(w.state.paused)
+        self.assertFalse(w.closed)
+        self.assertTrue(w.animator.exit_segments)
+        self.assertAlmostEqual(w.animator.exit_started_at, 44.3)
+        self.assertLess(w.animator.exit_finishes_at, 46)
+        self.tick(46)
+        self.assertFalse(w.animator.exit_segments)
+
+    def test_escape_while_putting_away_an_answered_cup_does_not_exit(self):
+        self._check_escape_during_cup_ending(True, 15.5, Action.REST_CLOSE)
+
+    def test_escape_after_a_cup_timeout_does_not_exit(self):
+        self._check_escape_during_cup_ending(False, 17.8, Action.REST_CLOSE)
+
+    def test_reminder_reply_sharing_the_same_clips_is_not_a_cup_game(self):
+        w = self.window
+        for action in (Action.WATER_THANKS, Action.REST_CLOSE):
+            with self.subTest(action=action), patch.object(w, "close") as close:
+                w.companion = begin(w.companion, action, 15)
+                w._on_escape(None)
+                close.assert_called_once_with()
 
     def test_drag_takes_over_cup_wait_instead_of_confirming(self):
         with patch("time.monotonic", return_value=10):

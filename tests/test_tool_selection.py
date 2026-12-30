@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
-from lulu_pet.companion import Action, BrushSession, begin
+from lulu_pet.companion import Action, BrushSession, begin, sleep
 from lulu_pet.pet_state import PetMood
 import test_work_touch_preview as fixture
 
@@ -31,6 +31,106 @@ class ToolSelectionTests(unittest.TestCase):
             self.assertEqual(self.pet.companion.action,Action.BRUSH)
             self.act(102.01,self.pet._on_release,self.event(124,141))
             self.pet._stop_brush(102.02)
+
+    def start_waking_with_brush(self):
+        self.pet.companion = sleep(self.pet.companion, 100., 20)
+        for stamp in (100., 100.5, 101.2, 102., 103., 104.):
+            self.paint(stamp)
+        self.select(104.2)
+        self.paint(104.36)
+        self.assertEqual(self.pet.companion.action, Action.WAKE)
+        self.assertTrue(self.pet._opaque_at(126, 154))
+
+    def test_first_stroke_while_waking_keeps_contact_and_does_not_drag_the_pet(self):
+        self.start_waking_with_brush()
+        w = self.pet
+        started = w.companion.started_at
+        before = w.root.geometry()
+        self.act(104.37, w._on_press, self.event(126, 154))
+        for stamp, x in ((104.42, 137), (104.48, 122), (104.53, 135)):
+            self.act(stamp, w._on_drag, self.event(x, 154))
+        w.root.update_idletasks()
+        self.assertFalse(w.drag_active)
+        self.assertIsNotNone(w.brush)
+        self.assertEqual(w.brush.strokes, 3)
+        self.assertEqual(w.companion.action, Action.WAKE)
+        self.assertEqual(w.companion.started_at, started)
+        self.assertEqual(w.root.geometry(), before)
+        for step in range(1, 52):
+            self.paint(104.54+step/30)
+        self.assertEqual(w.companion.action, Action.BRUSH)
+        self.assertEqual(w.brush.strokes, 3)
+        self.assertIsNotNone(w.brush.contact)
+        self.act(106.3, w._on_release, self.event(135, 154))
+        self.assertEqual(w.companion.action, Action.BRUSH_EXIT)
+        self.assertIsNone(w.drag_start)
+
+    def test_release_while_waking_does_not_replay_an_unseen_brush_or_stop_the_wake(self):
+        self.start_waking_with_brush()
+        w = self.pet
+        self.act(104.37, w._on_press, self.event(126, 154))
+        self.act(104.41, w._on_drag, self.event(137, 154))
+        self.act(104.44, w._on_release, self.event(137, 154))
+        self.assertTrue(w.brush_var.get())
+        self.assertIsNone(w.brush.contact)
+        self.assertEqual(w.companion.action, Action.WAKE)
+        self.assertIsNone(w.drag_offset)
+        for step in range(1, 61):
+            self.paint(104.44+step/30)
+            self.assertNotIn(w.companion.action, (Action.BRUSH, Action.BRUSH_EXIT))
+        self.act(106.5, w._on_press, self.event(124, 141))
+        self.assertEqual(w.companion.action, Action.BRUSH)
+        self.act(106.55, w._on_release, self.event(124, 141))
+
+    def finish_wake_before_brush_paint(self, *, cancel):
+        self.start_waking_with_brush()
+        w = self.pet
+        self.act(104.37, w._on_press, self.event(126, 154))
+        self.act(104.42, w._on_drag, self.event(137, 154))
+        deadline = w.companion.started_at + w.companion.wake_duration
+        self.paint(deadline-.01)
+        self.assertEqual(w.animator.last_action, "wake")
+        # State and presentation are separate timers. Release the grip in
+        # the gap after selecting the next action but before it is painted.
+        with patch("time.monotonic", new=lambda: deadline+.01):
+            w._tick_state()
+        self.assertEqual(w.companion.action, Action.BRUSH)
+        self.assertEqual(w.animator.last_action, "wake")
+        with patch("time.monotonic", new=lambda: deadline+.02):
+            if cancel:
+                self.assertTrue(w._cancel_pointer_press())
+            else:
+                w._on_release(self.event(137, 154))
+        self.assertEqual(w.companion.action, Action.NONE)
+        self.assertIsNone(w.drag_start)
+        self.assertTrue(w.brush_var.get())
+        for tick in range(8):
+            self.paint(deadline+.03+tick/30)
+            token = w.animator.dense_token
+            self.assertFalse(token and token[0] == "brush-exit")
+
+    def test_lifted_mouse_before_first_brush_paint_never_shows_the_deep_stroke(self):
+        self.finish_wake_before_brush_paint(cancel=False)
+
+    def test_capture_lost_before_first_brush_paint_never_shows_the_deep_stroke(self):
+        self.finish_wake_before_brush_paint(cancel=True)
+
+    def test_a_deliberate_lift_can_still_take_over_a_waking_brush_stroke(self):
+        self.start_waking_with_brush()
+        w = self.pet
+        self.act(104.37, w._on_press, self.event(126, 154))
+        self.act(104.42, w._on_drag, self.event(137, 154))
+        self.assertIsNotNone(w.brush)
+        self.assertFalse(w.drag_active)
+        farther = self.event(172, 129)
+        self.act(104.48, w._on_drag, farther)
+        w.root.update_idletasks()
+        self.assertIsNone(w.brush)
+        self.assertTrue(w.drag_active)
+        self.assertFalse(w.brush_var.get())
+        self.act(104.56, w._on_release, farther)
+        self.assertIsNone(w.drag_start)
+        self.assertNotIn(w.companion.action, (Action.BRUSH, Action.BRUSH_EXIT))
 
     def test_rapid_ear_taps_do_not_start_a_face_or_brush_action(self):
         for selected in (False, True):

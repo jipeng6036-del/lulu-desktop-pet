@@ -23,7 +23,7 @@ class OrangeMenuPaintTests(unittest.TestCase):
             actions.append(self.window.companion.action)
             paint()
 
-        with patch.object(self.window, "_show_current_frame", side_effect=capture):
+        with patch.object(self.window, "_show_current_frame", new=capture):
             command()
         self.assertEqual(actions, [expected])
 

@@ -124,8 +124,18 @@ class SpriteLabel(tk.Frame):
 
 def configure_application(root, window):
     NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
-    root.createcommand("::tk::mac::ReopenApplication", window._restore_interaction)
-    root.createcommand("::tk::mac::Quit", window.close)
+    reopen, quit_app = "::tk::mac::ReopenApplication", "::tk::mac::Quit"
+    root.createcommand(reopen, window._restore_interaction)
+    root.createcommand(quit_app, window.close)
+
+    def release_commands(event):
+        # Unlike bindings, createcommand callbacks live on the interpreter
+        # after the last widget is gone. Both commands hold the pet.
+        if event.widget is root:
+            root.deletecommand(reopen)
+            root.deletecommand(quit_app)
+
+    root.bind("<Destroy>", release_commands, add="+")
 
 
 def activate_application():

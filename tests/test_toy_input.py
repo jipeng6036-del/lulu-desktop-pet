@@ -145,6 +145,13 @@ class ToyInputTests(unittest.TestCase):
         self.release.assert_called_once_with(Point(900, 470))
         self.cancel.assert_not_called()
 
+    def test_button_up_with_new_owner_cancels_even_before_first_capture_poll(self):
+        self.press(at=40)
+        self.native.return_value = NativeMouseState(Point(730, 420), False, 1, 71)
+        self.toy._release(SimpleNamespace(x_root=745, y_root=423, time=75))
+        self.release.assert_not_called()
+        self.cancel.assert_called_once_with()
+
     def test_confirmed_up_survives_one_failed_cursor_read_on_tk_release(self):
         self.press(capture=42, at=40)
         self.poll(NativeMouseState(Point(730, 420), False, 1, None))

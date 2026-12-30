@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from collections import OrderedDict
+import logging
 import re
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
@@ -14,14 +15,18 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 from lulu_pet.ambient_motion import AmbientPose
 from lulu_pet.motion_feel import LiveTouchPose, MotionStyle
 from lulu_pet.clip_library import ClipLibrary
-from lulu_pet.companion import Action, DURATIONS, HIGHFIVE_LOWER_AT, IDLE_PERFORMANCES, WORK_CUDDLE_LEAD
+from lulu_pet.companion import (
+    Action, DURATIONS, HIGHFIVE_LOWER_AT, IDLE_PERFORMANCES, WORK_CUDDLE_LEAD, WORK_NAP_WAKE_AT,
+    blink_phase,
+)
 from lulu_pet.ground_geometry import GROUND_Y
 from lulu_pet.gift_gesture import gift_cancel_segments
 from lulu_pet.desktop_image import ALPHA_TABLE, transform_sprite
+from lulu_pet.expression_art import WaitingArm, expression_detail, folded_paws
 from lulu_pet.mood_joins import INDEX as MOOD_JOINS
 from lulu_pet.gait import GaitPlayer
 from lulu_pet.gesture_exit import (
-    GestureExit, IDLE_PAW_CLIPS, IDLE_PAW_DRAG_EXIT_LIMIT, brush_landing_segments, gesture_exit,
+    GestureExit, PAW_EXIT_CLIPS, IDLE_PAW_DRAG_EXIT_LIMIT, brush_landing_segments, gesture_exit,
     recovery_offer_segments,
 )
 from lulu_pet.dance import DanceExit, SETTLE_CLIP, SETTLE_FRAMES, release_frame as dance_release_frame, settle_slot
@@ -30,12 +35,22 @@ from lulu_pet.dance import DanceExit, SETTLE_CLIP, SETTLE_FRAMES, release_frame 
 BREATH_X = .0042
 BREATH_Y = .0074
 IDLE_SCALE_STEP = .0004
+EXPRESSION_JOIN_SECONDS = 6 / 30
+EXPRESSION_TAIL_FPS = 45
 IDLE_PERFORMANCE_NAMES = frozenset(action.value for action in IDLE_PERFORMANCES)
 BRUSH_POSE_CLIPS = frozenset({"pet-enter", "pet-loop", "brush", "brush-exit"})
+TOUCH_POSE_CLIPS = frozenset({
+    "touch-relax-enter", "touch-relax-hold", "touch-relax-exit", "touch-nuzzle",
+    "cuddle-join", "gemini-nuzzle", "gemini-nuzzle-release",
+})
 CUP_LIFT_CLIPS = frozenset({"rest-cup-enter", "story-cup-steady", "rest-cup-hold", "rest-cup-close"})
 HEAD_RED = [0]*23 + [255]*233
 HEAD_GOLD = [0]*36 + [255]*220
 HEAD_RUN = re.compile(rb"[\x40-\xff]+")  # Mask values >= 64.
+
+
+def _expression_settle(index, anchor):
+    return min(.12, abs(anchor-index)/30)
 
 
 @lru_cache(maxsize=128)
@@ -59,6 +74,118 @@ def idle_arc(age: float, start: float, rise: float, hold: float, fall: float) ->
     elapsed = age - start
     amount = max(0., min(1., elapsed / rise, (rise + hold + fall - elapsed) / fall))
     return amount * amount * (3. - 2. * amount)
+
+
+def _extra_blink(now, period):
+    # Reuse a nearby natural blink without changing the pet's own clock.
+    return blink_phase(now, period, True) > .4 and blink_phase(now+.86, period, True) >= .86
+
+
+@dataclass(frozen=True)
+class CrownGlance:
+    """One look up at the orange, then a small dip into the usual pose."""
+
+    started_at: float
+    extra_blink: bool
+
+    @classmethod
+    def start(cls, now, period):
+        return cls(now, _extra_blink(now, period))
+
+    def look_y(self, now):
+        age = now-self.started_at
+        if age >= .8:
+            return 108.
+        t = max(0., min(1., (age-.115)/.265))
+        up = idle_arc(age, 0., .105, .035, .145)
+        dip = idle_arc(age, .22, .145, .095, .33)
+        return 60. - 32.*up + 48.*t*t*(3.-2.*t) + 50.*dip
+
+    def closure(self, now):
+        age = now-self.started_at
+        if not self.extra_blink or age >= .61:
+            return 0.
+        return idle_arc(age, .19, .099, .128, .19)
+
+
+@dataclass(frozen=True)
+class PouchHover:
+    """One glance at the fish, distinct from a feeding invitation."""
+
+    started_at: float
+    extra_blink: bool
+    left_at: float | None = None
+
+    @classmethod
+    def start(cls, now, period):
+        return cls(now, _extra_blink(now, period))
+
+    def active(self, now):
+        if self.left_at is not None:
+            return now-self.left_at < .21
+        return 0 <= now-self.started_at < 1.08
+
+    def _lift(self, now):
+        return idle_arc(now-self.started_at, .29, .21, .21, .37)
+
+    def leave(self, now, motion):
+        if not self.active(now):
+            return None
+        if self.left_at is not None:
+            return self
+        # The regular tracker still aims down at the fish while the
+        # animation looks up. Do not reveal that old aim on the way out.
+        motion.retain_gaze(1.-self._lift(now))
+        return replace(self, left_at=now)
+
+    @staticmethod
+    def _fade(elapsed, duration):
+        t = max(0., min(1., 1.-elapsed/duration))
+        return t*t*(3.-2.*t)
+
+    def sample(self, pose, now, eyes, blink):
+        # If the pointer moves away, only unwind the part already shown.
+        # A delayed blink or look back must not follow the pointer elsewhere.
+        if not self.active(now):
+            return pose, eyes, blink
+        at = now if self.left_at is None else self.left_at
+        age = at-self.started_at
+        elapsed = 0. if self.left_at is None else now-self.left_at
+        fade = self._fade(elapsed, .21)
+        down = idle_arc(age, 0., .23, .08, .32)*fade
+        lift = self._lift(at)
+        tracking = 1.-lift if self.left_at is None else 1.
+        swing = (1.78*idle_arc(age, .03, .155, .01, .205)
+                 - .82*idle_arc(age, .305, .18, .02, .20)
+                 + .27*idle_arc(age, .59, .155, 0., .19))*fade
+        if self.extra_blink:
+            closing = idle_arc(age, .245, .085, .06, .105)
+            blink = max(blink, closing*self._fade(elapsed, .15))
+        x, y = eyes or (0., 0.)
+        gaze = (x*tracking-.5*down*(1.-lift), y*tracking)
+        return (replace(pose, head_x=pose.head_x*tracking-2.55*down,
+                        head_y=pose.head_y*tracking+3.5*down-.8*lift*fade, pouch_sway=swing),
+                gaze, blink)
+
+
+def mirror_nod(pose: AmbientPose, age: float, blink: float) -> tuple[AmbientPose, float]:
+    """Dip the already turned head, keeping the live gaze and planted feet."""
+    dip = idle_arc(age, .08, .26, .07, .34)
+    lift = idle_arc(age, 0., .10, 0., .13) + .55 * idle_arc(age, .59, .16, 0., .15)
+    closure = max(blink, idle_arc(age, .20, .095, .12, .12))
+    return replace(pose, head_x=pose.head_x * (1 - .10*dip),
+                   head_y=pose.head_y + 6.3*dip - .85*lift), closure
+
+
+def glance_at_pouch(pose: AmbientPose, age: float, eyes, blink: float):
+    """Look down at the pouch, then back at the person before raising a paw."""
+    down = idle_arc(age, 0., .39, .20, .46)
+    back = idle_arc(age, .81, .29, .22, .32)
+    x, y = eyes or (0., 0.)
+    glance = (x*back - 2.3*down, y*back + 3.*down)
+    return (replace(pose, head_x=pose.head_x*back - 4.3*down,
+                    head_y=pose.head_y*back + 6.4*down - .8*back),
+            glance, max(blink, idle_arc(age, .82, .08, .05, .12)))
 
 
 @dataclass(frozen=True)
@@ -120,8 +247,7 @@ def head_landmark(image: Image.Image) -> tuple[float, float, float, float]:
     return left + right, top + bottom + 30, (right - left) * 2, (bottom - top) * 2
 
 
-def warp_head(image: Image.Image, source: tuple, destination: tuple, floor: float = 150,
-              *, smooth_edges: bool = False) -> Image.Image:
+def _head_mesh(source, destination, floor, scale):
     cx, cy, width, height = source
     tx, ty, target_width, target_height = destination
     dx, dy = max(-18, min(18, tx - cx)), max(-15, min(15, ty - cy))
@@ -140,9 +266,14 @@ def warp_head(image: Image.Image, source: tuple, destination: tuple, floor: floa
             break
         quad = (*point(0, top), *point(0, bottom), *point(192, bottom), *point(192, top))
         mesh.append(((0, top, 192, bottom), quad))
-    scale = image.width // 192
     if scale != 1:
         mesh = [(tuple(v * scale for v in box), tuple(v * scale for v in quad)) for box, quad in mesh]
+    return mesh
+
+
+def warp_head(image: Image.Image, source: tuple, destination: tuple, floor: float = 150,
+              *, smooth_edges: bool = False) -> Image.Image:
+    mesh = _head_mesh(source, destination, floor, image.width // 192)
     result = image.copy()
     if mesh:
         size = (image.width, mesh[-1][0][3])
@@ -169,6 +300,48 @@ def transform_pose(image: Image.Image, size: tuple[int, int], matrix: tuple) -> 
             return result
     return image.convert("RGBa").transform(
         size, Image.Transform.AFFINE, matrix, resample=Image.Resampling.BICUBIC).convert("RGBA")
+
+
+def _gaze_band(pixels, width, mesh):
+    """Rasterize whole mesh cells using their original source coordinates."""
+    top = mesh[0][0][1]
+    height = mesh[-1][0][3]-top
+    # Do not recompute a quad from a crop. Its sampling origin, size and
+    # neighbours must be identical to the single-pass head warp.
+    local = [((x, y-top, right, bottom-top), quad) for (x, y, right, bottom), quad in mesh]
+    return pixels.transform((width, height), Image.Transform.MESH, local,
+                            resample=Image.Resampling.BICUBIC).convert("RGBA")
+
+
+def _assemble_gaze(image, pixels, width, lower, upper_job):
+    """Combine the two independently rendered bands before the body transform."""
+    bottom = _gaze_band(pixels, width, lower)
+    top = upper_job.result()
+    image = image.copy()
+    image.paste(top)
+    image.paste(bottom, (0, top.height))
+    if width < image.width:
+        image.paste((0, 0, 0, 0), (width, 0, image.width, top.height+bottom.height))
+    return image
+
+
+def _detail_gaze(make_head, matrix):
+    image = make_head()
+    return transform_pose(image, image.size, matrix)
+
+
+def _submit_gaze(pool, image, head, matrix):
+    mesh = _head_mesh((96, 75, 100, 90), head, 125, 2)
+    bounds = image.getbbox()
+    # Pure translation, tapered to zero at the neck. Clip only the empty
+    # trailing columns beyond the full bicubic sampling radius.
+    dx = max(0., head[0]-96)
+    width = min(image.width, ceil(bounds[2]+2*dx+3)) if bounds else image.width
+    pixels = image.convert("RGBa")
+    # Enqueue the independent work first. No worker submits another job.
+    upper = pool.submit(_gaze_band, pixels, width, mesh[:1])
+    make_head = partial(_assemble_gaze, image, pixels, width, mesh[1:], upper)
+    return pool.submit(_detail_gaze, make_head, matrix)
 
 
 def apply_foot_mesh(rendered: Image.Image, mesh: list) -> None:
@@ -208,26 +381,68 @@ def shift_idle_eyes(image: Image.Image, dx: float, dy: float, *, waiting: bool =
     return output
 
 
-def sway_accessory(image: Image.Image, amount: float) -> Image.Image:
+def with_eyelids(base: Image.Image, blink: Image.Image) -> Image.Image:
+    """Apply just the eye band. Blink frames also change the ear silhouette."""
+    scale = base.width // 192
+    box = tuple(v*scale for v in (66, 49, 125, 68))
+    patch = blink.crop(box)
+    token = blink.info.get("lulu_frame")
+    if scale == 2 and token in (("idle-blink", 7), ("idle-blink", 8)):
+        # These two 384x416 atlas cells retain a broken strip of eye white
+        # above the closed lids. Continue the adjacent fur shading up to,
+        # but not over, the last slit (7) or either lower lid arc (8).
+        bottom = 116 if token[1] == 7 else 121
+        for left, right, inner, outer in ((134, 156, 134, 156), (218, 242, 222, 239)):
+            width = right-left
+            shade = Image.new("RGBA", (width, 2))
+            shade.paste(blink.crop((left, 112, right, 113)))
+            # Both corners of the right lid already curve up at row 121.
+            lower = blink.crop((inner, 121, outer, 122))
+            shade.paste(lower.resize((width, 1), Image.Resampling.BILINEAR), (0, 1))
+            band = shade.resize((width, 9), Image.Resampling.BILINEAR)
+            patch.paste(band.crop((0, 0, width, bottom-113)), (left-box[0], 113-box[1]))
+    patch.putalpha(base.crop(box).getchannel("A"))
+    image = base.copy()
+    image.paste(patch, box[:2])
+    return image
+
+
+def sway_accessory(image: Image.Image, amount: float, *, standing=False) -> Image.Image:
     if abs(amount) < .01:
         return image
     amount = max(-1.8, min(1.8, amount))
-    patch = image.crop((20, 122, 92, 170))
+    # The standing fish touches the wrist and a cutout in the shorts.
+    # Move its eyes together and pin the lower left edge at the cutout.
+    scale = image.width // 192
+    if standing:
+        rect = (48, 128, 88, 164)
+        columns, rows = (0, 5, 10, 28, 40), (0, 10, 23, 28, 36)
+    else:
+        rect = (20, 122, 92, 170)
+        columns, rows = range(0, 73, 18), range(0, 49, 12)
+    box = tuple(i*scale for i in rect)
+    patch = image.crop(box)
     mesh = []
 
     def point(x, y):
-        envelope = sin(pi*x/72)*sin(pi*y/48)
-        return x-amount*envelope, y
+        if standing:
+            envelope = float(0 < x < 40 and 0 < y < 36)
+            if x == 5:
+                envelope *= .35 if y < 28 else 0.
+            elif y == 28:
+                envelope *= .70
+        else:
+            envelope = sin(pi*x/72)*sin(pi*y/48)
+        return (x-amount*envelope)*scale, y*scale
 
-    for left in range(0, 72, 18):
-        for top in range(0, 48, 12):
-            right, bottom = left+18, top+12
-            mesh.append(((left, top, right, bottom), (*point(left, top), *point(left, bottom),
-                                                       *point(right, bottom), *point(right, top))))
+    for left, right in zip(columns, columns[1:]):
+        for top, bottom in zip(rows, rows[1:]):
+            rect = left*scale, top*scale, right*scale, bottom*scale
+            mesh.append((rect, (*point(left, top), *point(left, bottom), *point(right, bottom), *point(right, top))))
     patch = patch.convert('RGBa').transform(patch.size, Image.Transform.MESH, mesh,
                                            resample=Image.Resampling.BICUBIC).convert('RGBA')
     output = image.copy()
-    output.paste(patch, (20, 122))
+    output.paste(patch, box[:2])
     return output
 
 
@@ -254,6 +469,7 @@ class SpriteAnimator:
         self.mood_join = None
         self.duration = 0.12
         self.alpha: Image.Image | None = None
+        self.pose_worker_failed = False
         self.current_landmark: tuple | None = None
         self.previous_landmark: tuple | None = None
         self.transform = (1.0, 1.0, 0.0, 0.0, 0.0)
@@ -266,10 +482,22 @@ class SpriteAnimator:
                 if detail.is_file():
                     with Image.open(detail) as source:
                         self.daily_detail[group, index] = source.convert("RGBA")
+        self.waiting_arm = None
+        waiting = self.daily_detail.get(("waiting", 0))
+        standing = self.images.get(("waiting", 0))
+        if (waiting is not None and waiting.size == (384, 416)
+                and standing is not None and standing.size == (192, 208)):
+            self.waiting_arm = WaitingArm(standing, waiting)
+            self.daily_detail["waiting", 0] = self.waiting_arm.apply(waiting)
+        for index in (1, 2, 4):
+            key = "waiting", index
+            if key in self.daily_detail:
+                self.daily_detail[key] = folded_paws(self.images[key], self.daily_detail[key])
         self.detail_by_image = {
             id(self.images[key]): detail for key, detail in self.daily_detail.items()
         }
         self.use_detail = False
+        self.stretch_detail: bool | None = None
         self.nuzzle_clips = ClipLibrary(asset_root/"clips", cache_limit=2, compact=True)
         self.gait = GaitPlayer(asset_root/"clips")
         self.loaded_gait = GaitPlayer(asset_root/"clips","loaded")
@@ -287,6 +515,7 @@ class SpriteAnimator:
         self.finishing_fetch=False
         self.raw_dense=False
         self.idle_cache = OrderedDict()
+        self._last_look = self._parked_look = None
         self.dense_token = None
         self.live_film_token = None
         self.last_dense_pose = None
@@ -343,6 +572,10 @@ class SpriteAnimator:
                 return GestureExit(now, 7 / self.clips.fps,
                                    ((name, start, start + 7),), previous_image, token)
 
+    def _is_raw_pose(self, image):
+        return (self.raw_dense and self.dense_token is not None and image is not None
+                and image.info.get("lulu_frame") == self.dense_token)
+
     def finish_reaction_before(self, upcoming, now, previous_image, *, going_to_nest=False):
         if self.dance_exit is not None:
             self.queued_tap_release = False
@@ -381,19 +614,24 @@ class SpriteAnimator:
             self.gesture_exit = None
             return None
         if self.gesture_exit is not None:
-            if (upcoming == "lift" and self.last_action == "highfive"
-                    and self.gesture_exit.end - now > .18):
-                self.gesture_exit = gesture_exit(self.clips, self.last_action, self.dense_token,
-                                                 upcoming, now, previous_image) or self.gesture_exit
-            if (upcoming == "lift" and self.last_action in IDLE_PAW_CLIPS
-                    and self.gesture_exit.end - now > IDLE_PAW_DRAG_EXIT_LIMIT):
-                self.gesture_exit = gesture_exit(self.clips, self.last_action, self.dense_token,
-                                                 upcoming, now, previous_image) or self.gesture_exit
+            if upcoming == "lift" and (self.last_action == "highfive" or self.last_action in PAW_EXIT_CLIPS):
+                cap = .18 if self.last_action == "highfive" else IDLE_PAW_DRAG_EXIT_LIMIT
+                if self.gesture_exit.end - now > cap:
+                    shorter = gesture_exit(self.clips, self.last_action, self.dense_token,
+                                            upcoming, now, previous_image)
+                    if shorter is not None:
+                        # A drag can shorten the release begun on mouse-down.
+                        # Its new first pose is the one currently on screen.
+                        shorter.first_raw = self._is_raw_pose(previous_image)
+                        self.gesture_exit = shorter
             if now < self.gesture_exit.end:
                 return self.gesture_exit.end
             if self.gesture_exit.endpoint_at is None:
                 self.gesture_exit.endpoint_at=now
-            next_frame=self.gesture_exit.endpoint_at+1/self.clips.fps
+            # Allow the next regular drag frame to take over even if it
+            # arrives slightly early. A same-tick redraw still sees rest.
+            hold = .5 if upcoming == "lift" and self.last_action in PAW_EXIT_CLIPS else 1.
+            next_frame = self.gesture_exit.endpoint_at + hold/self.clips.fps
             if now<next_frame-1e-7:
                 return next_frame
             self.gesture_exit=None
@@ -427,8 +665,7 @@ class SpriteAnimator:
                 self.gesture_exit = gesture_exit(self.clips, self.last_action, self.live_film_token or self.dense_token,
                                                  upcoming, now, previous_image)
             if self.gesture_exit is not None:
-                self.gesture_exit.first_raw = (self.raw_dense and previous_image is not None
-                                               and previous_image.info.get("lulu_frame") == self.dense_token)
+                self.gesture_exit.first_raw = self._is_raw_pose(previous_image)
         return self.gesture_exit.end if self.gesture_exit else None
 
     def discard_cancelled_pose(self, now):
@@ -439,16 +676,32 @@ class SpriteAnimator:
         self.gesture_exit = self.happy_return = self.dance_exit = None
         self.last_action = "none"
         self.dense_token = self.live_film_token = self.recovery_token = None
+        self.stretch_detail = None
+        self._last_look = self._parked_look = None
         self.last_dense_pose = self.mixed = self.previous = None
         self.target = self.current_landmark = self.previous_landmark = None
         self.mood_join = self.expression_join = None
         self.brush_exit_from = self.brush_resume_from = None
 
+    def resume_roll(self, now):
+        """A lost grab restores the displayed roll, including its paw pose."""
+        token = self.exit_segments[0] if self.exit_segments else self.dense_token
+        if token and token[0].startswith("ground-roll-"):
+            self.exit_segments.clear()
+            self.exit_endpoint_at = None
+            self.exit_finishes_at = now
+
     def finish_ground(self, now):
         token = self.dense_token
-        if not token or self.exit_segments or self.last_action in {"recovery-ready", "recovery-tracking"}:
+        if (not token or self.exit_segments or self.gesture_exit is not None
+                or self.last_action in {"recovery-ready", "recovery-tracking"}):
             return
         name, index = token
+        # A shared rest-stretch atlas can also be a short paw release.
+        # Its next render chooses that exit from the live pose. Starting a
+        # ground track as well would leave each waiting for the other.
+        if name == PAW_EXIT_CLIPS.get(self.last_action):
+            return
         segments = []
         if name.startswith("ground-gift-"):
             segments = [(name, start, end) for start, end in gift_cancel_segments(index)]
@@ -816,6 +1069,18 @@ class SpriteAnimator:
             return self.clips.frame("highfive-close", age - HIGHFIVE_LOWER_AT)
         return self.clips.frame("highfive-loop", age - 0.8, loop=True)
 
+    @property
+    def touch_visible(self):
+        """The last frame can still be exiting while a new reply is queued."""
+        token = self.live_film_token or self.dense_token
+        return token is not None and token[0] in TOUCH_POSE_CLIPS
+
+    @property
+    def brush_visible(self):
+        return (self.last_action == "brush" and self.dense_token is not None
+                and self.dense_token[0] in BRUSH_POSE_CLIPS
+                and self.gesture_exit is None and not self.exit_segments)
+
     def brush_release_duration(self, token):
         if not token or token[0] not in BRUSH_POSE_CLIPS:
             return DURATIONS[Action.BRUSH_EXIT]
@@ -862,8 +1127,18 @@ class SpriteAnimator:
         return (self.clips.frame("brush", age - enter_seconds, loop=True)
                 or self.clips.frame("pet-loop", age - enter_seconds, loop=True))
 
+    def full_stretch_available(self) -> bool:
+        # Probe the first real frame once at selection time. The clip
+        # library owns page caching, fallback atlases and repair cooldowns.
+        name = "rest-stretch"
+        return (self.clips.count(name) == round(self.clips.fps*DURATIONS[Action.IDLE_FULL_STRETCH])
+                and self.clips.detail_frame((name, 0)) is not None
+                and self.clips.frame(name, 0.) is not None)
+
     def _idle_performance_frame(self, action: str, age: float) -> Image.Image:
         base = self.images["idle", 0]
+        if action == Action.IDLE_FULL_STRETCH.value:
+            return self.clips.frame("rest-stretch", age) or base
         if action == Action.IDLE_STRETCH.value:
             # Raise and lower both paws along the same short shoulder stretch.
             if age < 1.20:
@@ -901,9 +1176,7 @@ class SpriteAnimator:
                 blink = (self.clips.detail_frame(("idle-blink", eyelid)) if scale == 2 else
                          self.clips.frame("idle-blink", eyelid / self.clips.fps))
                 if blink is not None:
-                    base = base.copy()
-                    box = tuple(v * scale for v in (61, 45, 128, 70))
-                    base.paste(blink.crop(box), box[:2])
+                    base = with_eyelids(base, blink)
             x, y = -2.1 * dip * gain, 9.2 * dip * gain
         else:
             down = idle_arc(age, 0, 0.55, 0.74, 0.86)
@@ -924,7 +1197,23 @@ class SpriteAnimator:
         x, y, side = track[index]
         return round(x - side / 2), round(y - side / 2), side
 
-    def _dense_frame(self, action: str, age: float) -> Image.Image | None:
+    def changing_expression(self, now):
+        """Only the short handoff needs precise ticks, never a looping face."""
+        if self.expression_join is None or not self.last_action.startswith("expression-"):
+            return False
+        _, index, _, anchor, join, tail = self.expression_join
+        duration = tail[2]/EXPRESSION_TAIL_FPS if tail else 0.
+        if join is not None:
+            duration += _expression_settle(index, anchor) + EXPRESSION_JOIN_SECONDS
+        return 0 <= now-self.expression_started_at < duration
+
+    def _loop_expression(self, name, age):
+        pose = self.clips.frame(name, age, loop=True)
+        # A pause or a long render can skip an entire prepared transition.
+        self.clips.cancel_expected()
+        return pose
+
+    def _dense_frame(self, action: str, age: float, *, pose_worker=None) -> Image.Image | None:
         previous=self.last_action
         if action != "release":
             self.queued_tap_release = False
@@ -950,7 +1239,8 @@ class SpriteAnimator:
         if action == "contact" and previous != "contact":
             self.contact_from = self.last_highfive_age if previous == "highfive" else None
         if action in {"release", "cuddle", "work_cuddle"} and previous != action:
-            self.pet_release_from=self.last_pet_age
+            # A release can arrive before the first pet frame after waking.
+            self.pet_release_from = self.last_pet_age if previous == "pet" else 0.0
         if action == "brush-exit" and previous != action:
             token = self.dense_token
             self.brush_exit_from = (
@@ -962,7 +1252,9 @@ class SpriteAnimator:
             self.brush_resume_from = (
                 token if previous == "brush-exit" and token and token[0] in BRUSH_POSE_CLIPS else None
             )
-        if action=="deliver" and previous!="deliver":
+        # An interrupted grip resumes the very same offer, including the
+        # last part of the carry stride which led into the simplified pose.
+        if action == "deliver" and previous not in {"deliver", "recovery-tracking"}:
             self.deliver_from=self.last_carry_age if previous=="carry" else 0.0
         if action=="nod" and previous=="deliver":self.finishing_fetch=True
         elif action!="nod":self.finishing_fetch=False
@@ -999,23 +1291,54 @@ class SpriteAnimator:
                 old,index,slot,anchor,join,tail=self.expression_join
                 if tail:
                     tail_name,start,steps=tail
-                    if elapsed<steps/45:
-                        return self.clips.frame(tail_name,(start+int(elapsed*45))/30)
-                    elapsed-=steps/45
+                    if elapsed < steps/EXPRESSION_TAIL_FPS:
+                        cell = start+int(elapsed*EXPRESSION_TAIL_FPS)
+                        if (cell % 7 == 0 and tail_name.startswith("join-")
+                                and self.dense_token == (tail_name, cell) and self.mixed is not None
+                                and self.mixed.info.get("lulu_frame") == self.dense_token
+                                and self.clips.reading_expression(tail_name)):
+                            # A second change can arrive during the first
+                            # decode. Keep the anchor and let that read finish.
+                            return self.mixed
+                        pose = self.clips.frame(tail_name, cell/30)
+                        self.clips.expect_expression(join or action, pose_worker)
+                        return pose
+                    elapsed -= steps/EXPRESSION_TAIL_FPS
                 if join is None:
-                    return self.clips.frame(action,index/30+elapsed,loop=True)
-                settle=min(.12,abs(anchor-index)/30)
+                    return self._loop_expression(action, index/30+elapsed)
+                settle = _expression_settle(index, anchor)
                 if elapsed<settle:
+                    self.clips.expect_expression(join, pose_worker)
                     sample=round(index+(anchor-index)*elapsed/settle)
                     return self.clips.frame(old,sample/30)
                 elapsed-=settle
-                if elapsed<.20:
-                    return self.clips.frame(join,(slot*7+min(6,int(elapsed*30)))/30)
-                return self.clips.frame(action,elapsed-.20,loop=True)
+                if elapsed < EXPRESSION_JOIN_SECONDS:
+                    step = min(5, int(elapsed*30+1e-6))
+                    # A Tk tick can be just early, then the following one
+                    # just late. Allow one millisecond only for a pose we've
+                    # already shown. Do not skip an unseen pose or the end.
+                    previous_frame = self.dense_token
+                    if (step < 5 and (step+1)/30-elapsed <= .001 and previous_frame
+                            and previous_frame[0] == join
+                            and 0 <= previous_frame[1]-(slot*7+step) <= 1):
+                        step += 1
+                    if step == 0 and self.clips.expect_expression(join, pose_worker):
+                        # Frame zero is the outgoing pose. Reuse that exact
+                        # anchor while the rest of the transition decodes.
+                        pose = self.clips.copy_loaded_frame((old, anchor))
+                        if pose is not None:
+                            pose.info["lulu_frame"] = (join, slot*7)
+                            return pose
+                    pose = self.clips.frame(join, (slot*7+step)/30)
+                    self.clips.expect_expression(action, pose_worker)
+                    return pose
+                return self._loop_expression(action, elapsed-EXPRESSION_JOIN_SECONDS)
             entry=action.replace("expression-", "notice-",1)
             entry_duration=self.clips.count(entry)/self.clips.fps
-            if elapsed<entry_duration:return self.clips.frame(entry,elapsed)
-            return self.clips.frame(action,elapsed-entry_duration,loop=True)
+            if elapsed<entry_duration:
+                self.clips.expect_expression(action, pose_worker)
+                return self.clips.frame(entry,elapsed)
+            return self._loop_expression(action, elapsed-entry_duration)
         if action == "wave":
             return self.clips.frame("friendly-wave",age)
         if action in {"pointer-left","pointer-right"}:
@@ -1035,9 +1358,9 @@ class SpriteAnimator:
             self.sleep_family, self.sleep_enter_seconds, self.last_sleep_age = 'work-nap', 1.5, age
             if age < 1.5:
                 return self.clips.frame("work-nap-enter", age)
-            if age < 6.3:
+            if age < WORK_NAP_WAKE_AT:
                 return self.clips.frame("work-nap-loop", age-1.5, loop=True)
-            return self.clips.frame("work-nap-wake", age-6.3)
+            return self.clips.frame("work-nap-wake", age-WORK_NAP_WAKE_AT)
         if action == "happy_wiggle":
             if age < 0.6:
                 return self.clips.frame("dance-sway-left-short", age)
@@ -1142,6 +1465,8 @@ class SpriteAnimator:
             if age < 4.0:
                 return self.clips.frame("feed-eat",age-1.6)
             return self.clips.frame("feed-close",age-4.0)
+        if action == "pouch_invite":
+            return self.clips.frame("feed-open", age)
         if action == "pet":
             age += .10*min(1,age/.08)*max(0,1-age/1.2)
             self.last_pet_age=age
@@ -1299,13 +1624,55 @@ class SpriteAnimator:
         self.idle_cache.move_to_end(key)
         return grounded
 
+    def display_detail(self, base, token):
+        """Resolve the same corrected layer for playback, hover and exits."""
+        detail = self.clips.detail_frame(token)
+        if detail is None:
+            return None
+        if token[0] == "expression-waiting" and self.waiting_arm is not None:
+            return self.waiting_arm.apply(detail)
+        if token[0] == "notice-waiting" and 4 <= token[1] < 8:
+            return folded_paws(base, detail)
+        return expression_detail(base, detail)
+
+    def _parked_layers(self, base, detail, ambient, eyes):
+        """Reuse one exact eye and head pose, before the live breath transform."""
+        head = (96+ambient.head_x, 75+ambient.head_y, 100, 90)
+        request = head, eyes, self._smooth_edges
+        if self._parked_look is not None:
+            source, high, previous, layers = self._parked_look
+            if source is base and high is detail and previous == request:
+                return layers
+        # A moving pointer uses the normal paired path. Do not quantize
+        # coordinates or fill a cache with transient poses.
+        if self._last_look != request:
+            self._last_look = request
+            return None
+
+        def prepare(image):
+            if eyes is not None:
+                image = shift_idle_eyes(image, *eyes)
+            return self._warp_head(image, (96, 75, 100, 90), head, floor=125)
+
+        layers = prepare(base), prepare(detail) if detail is not None else None
+        self._parked_look = base, detail, request, layers
+        return layers
+
+    def _disable_parallel_pose(self):
+        self.pose_worker_failed = True
+        logging.getLogger(__name__).warning("Parallel pose rendering failed. Rebuilding the detail layer locally.",
+                                            exc_info=True)
+
     def render(self, key: tuple[str, int], now: float, action: str, age: float = 0.0,
                calm: bool = False, still: bool = False, prop: int | None = None,
                motion: MotionStyle = MotionStyle(), head_offset: float = 0.0, nest: bool = False,
                doze_period: float | None = 45, touch_pose: LiveTouchPose | None = None,
                eyes: tuple[float, float] | None = None, ambient: AmbientPose | None = None,
                allow_happy_return: bool = False, reduced: bool = False,
-               prop_position: tuple[float, float] | None = None, single_pose_idle: bool = False) -> Image.Image:
+               prop_position: tuple[float, float] | None = None, single_pose_idle: bool = False,
+               pose_worker=None, fixed_gaze: bool = False) -> Image.Image:
+        if not action.startswith("expression-"):
+            self.clips.cancel_expected()
         ambient = ambient if action in {"none", "expression-waiting", "fetch_run", "recovery-carry"} and not still else None
         dt = max(0.0, min(0.1, now - self.last_time))
         if now < self.last_time:
@@ -1387,6 +1754,7 @@ class SpriteAnimator:
             else:
                 self.dance_skip_land = False
         prior_dense = self.dense_token
+        prior_action = self.last_action
         self.raw_dense=False
         self.nest_active = nest
         self.calm_sleep = calm
@@ -1496,7 +1864,7 @@ class SpriteAnimator:
                 dense = self.clips.frame("pet-enter", min(.40, dense_age))
                 self.last_action = action
             else:
-                dense = self._dense_frame(action, dense_age)
+                dense = self._dense_frame(action, dense_age, pose_worker=pose_worker)
             if action == "land":
                 motion = replace(motion, grip=self.last_lift_motion.grip)
         else:
@@ -1517,6 +1885,17 @@ class SpriteAnimator:
             dense = self._ground_dense(dense)
         visible_clip = gait_image if gait_image is not None else dense
         self.dense_token = visible_clip.info.get("lulu_frame") if visible_clip is not None else None
+        # The two rest-stretch atlases are different performances. Select
+        # the take on entry and let any subsequent gesture/ground exit
+        # inherit it. The toilet offer uses the transformed standard take.
+        if self.dense_token and self.dense_token[0] == "rest-stretch":
+            if (self.stretch_detail is None or prior_action != action
+                    or not prior_dense or prior_dense[0] != "rest-stretch"):
+                prefer_detail = action == Action.IDLE_FULL_STRETCH.value or (
+                    self.use_detail and action != Action.TOILET_OFFER.value)
+                self.stretch_detail = prefer_detail and self.clips.detail_frame(self.dense_token) is not None
+        else:
+            self.stretch_detail = None
         if (prop == 1 and self.dense_token is not None and self.dense_token[0] == f"act-{action}"
                 and self.clips.specs[self.dense_token[0]].get("baked_prop")):
             # The same visible leaf travels with the paw during playback and interruption.
@@ -1546,7 +1925,7 @@ class SpriteAnimator:
             self.changed_at = now
         target = self.images[key]
         target_landmark = self.landmarks[key]
-        weight = min(1.0, max(0.0, (now - self.changed_at) / self.duration))
+        weight = 1. if still and fixed_gaze else min(1.0, max(0.0, (now - self.changed_at) / self.duration))
         weight = weight * weight * (3 - 2 * weight)
         if self.previous is not None and self.previous_landmark is not None and weight < 1.0:
             self.current_landmark = tuple(a + (b - a) * weight for a, b in zip(self.previous_landmark, target_landmark))
@@ -1562,7 +1941,7 @@ class SpriteAnimator:
             if self.use_detail and action == "none" and dense is None and registered is None:
                 source_detail = source.info.get("daily_detail") or self.detail_by_image.get(id(source))
                 if source_detail is None and source.info.get("lulu_frame"):
-                    source_detail = self.clips.detail_frame(source.info["lulu_frame"])
+                    source_detail = self.display_detail(source, source.info["lulu_frame"])
                 if source_detail is not None:
                     self.mixed.info["daily_detail"] = self._warp_head(source_detail, anchor, self.current_landmark)
 
@@ -1602,7 +1981,7 @@ class SpriteAnimator:
                 if abs(ambient.head_x) + abs(ambient.head_y) >= 0.045:
                     rendered = self._warp_head(rendered, (96, 75, 100, 90),
                                          (96 + ambient.head_x, 75 + ambient.head_y, 100, 90), floor=125)
-                detail = self.clips.detail_frame(self.dense_token) if self.use_detail else None
+                detail = self.display_detail(dense, self.dense_token) if self.use_detail else None
                 if detail is not None:
                     if eyes is not None:
                         detail = shift_idle_eyes(detail, *eyes, waiting=True)
@@ -1685,9 +2064,10 @@ class SpriteAnimator:
         if planted:
             dx, angle = 0.0, 0.0
         idle_key = None
-        if (gait_image is None and action == "none" and dense is None and prop is None and eyes is None
+        if (gait_image is None and action == "none" and dense is None and prop is None and (eyes is None or fixed_gaze)
                 and touch_pose is None and stationary
-                and (ambient is None or not ambient.eyelid and not ambient.scan and ambient.stride < 0.015 and abs(ambient.head_x) + abs(ambient.head_y) < 0.045)
+                and (ambient is None or not ambient.eyelid and not ambient.scan and not ambient.pouch_sway
+                     and ambient.stride < 0.015 and abs(ambient.head_x) + abs(ambient.head_y) < 0.045)
                 and abs(head_offset) < 0.015 and weight >= 1
                 and abs(dx) < 0.005 and abs(dy) < 0.005 and abs(angle) < 0.00001):
             # Sub-tenth-pixel breathing steps retain 30 Hz presentation with bounded reuse.
@@ -1695,7 +2075,7 @@ class SpriteAnimator:
             sy = round(sy / IDLE_SCALE_STEP) * IDLE_SCALE_STEP
             # The same breathing pose can be requested on either side of
             # 100% after a resize or a move to a different DPI monitor.
-            idle_key = ("idle-render", key, sx, sy, self.use_detail)
+            idle_key = ("idle-render", key, sx, sy, eyes, self.use_detail)
             cached = self.idle_cache.get(idle_key)
             if cached is not None:
                 self.idle_cache.move_to_end(idle_key)
@@ -1718,7 +2098,11 @@ class SpriteAnimator:
         elif ambient is not None and ambient.eyelid and key == ("idle",0):
             eyelids = self.clips.frame("idle-blink",ambient.eyelid/self.clips.fps)
             if eyelids is not None:
-                base = eyelids
+                base = with_eyelids(target, eyelids)
+                if self.use_detail and key in self.daily_detail:
+                    lids = self.clips.detail_frame(("idle-blink", ambient.eyelid))
+                    if lids is not None:
+                        base.info["daily_detail"] = with_eyelids(self.daily_detail[key], lids)
         if touch_pose is not None and touch_pose.film_frame >= 0 and dense is not None:
             level = min(4, round(4 * touch_pose.film_weight))
             if action == "lift" and 0 < round(8*touch_pose.film_weight) < 8:
@@ -1734,17 +2118,29 @@ class SpriteAnimator:
                     base = frame
                     self.live_film_token = frame.info.get("lulu_frame")
         detail = None
-        if (self.use_detail and action in {"none", "work_breathe", "full"} and planted_motion and gait_image is None
+        if self.stretch_detail and base is dense:
+            # Preserve the same film when a landing or press still needs a
+            # small transform, instead of falling back to a different pose.
+            detail = self.display_detail(base, self.dense_token)
+        elif (self.use_detail and action in {"none", "work_breathe", "full"} and planted_motion and gait_image is None
                 and prop is None and touch_pose is None
                 and (ambient is None or ambient.stride < .015)):
             frame_token = base.info.get("lulu_frame")
             if "daily_detail" in base.info:
                 detail = base.info["daily_detail"]
             elif frame_token:
-                detail = self.clips.detail_frame(frame_token)
+                detail = self.display_detail(base, frame_token)
             elif base is target:
                 detail = self.daily_detail.get(key)
-        if eyes is not None and key[0] == "waiting" and action in {"none", "expression-waiting"}:
+        parked = None
+        if (key == ("idle", 0) and action == "none" and dense is None and stationary and weight >= 1 and base is target
+                and ambient is not None and not ambient.eyelid and not ambient.scan and not ambient.pouch_sway
+                and not ambient.stride and abs(ambient.head_x)+abs(ambient.head_y) >= .045
+                and gait_image is None and prop is None and touch_pose is None and abs(head_offset) < .015):
+            parked = self._parked_layers(base, detail, ambient, eyes)
+        if parked is not None:
+            base, detail = parked
+        elif eyes is not None and key[0] == "waiting" and action in {"none", "expression-waiting"}:
             if detail is not None:
                 detail = shift_idle_eyes(detail, *eyes, waiting=True)
             base = shift_idle_eyes(base, *eyes, waiting=True)
@@ -1754,11 +2150,17 @@ class SpriteAnimator:
             base = shift_idle_eyes(base if ambient is not None and (ambient.eyelid or ambient.scan) else target, *eyes)
         elif eyes is not None and action == "fetch-prepare":
             base = shift_idle_eyes(base, *eyes)
-        if grip is not None and abs(motion.sway) > .001:
+        if ambient is not None and ambient.pouch_sway and action == "none" and key == ("idle", 0):
+            base = sway_accessory(base, ambient.pouch_sway, standing=True)
+            if detail is not None:
+                detail = sway_accessory(detail, ambient.pouch_sway, standing=True)
+        elif grip is not None and abs(motion.sway) > .001:
             # The loose pouch follows the suspended feet while the strap stays attached.
             base = sway_accessory(base, motion.sway * 30)
         elif action in {'lift', 'land', 'none', 'work_breathe'} and abs(motion.sway) > .001:
             base = sway_accessory(base, -motion.sway * 8)
+        detail_job = None
+        detail_head = None
         if touch_pose is not None:
             base = self._warp_head(base, (96, 75, 100, 90),
                              (96 + touch_pose.x, 75 + touch_pose.y, 100, 90), floor=125)
@@ -1767,15 +2169,39 @@ class SpriteAnimator:
             if detail is not None:
                 detail = self._warp_head(detail, (96, 75, 100, 90), (96 + offset, 75, 100, 90), floor=125)
             base = self._warp_head(base, (96, 75, 100, 90), (96 + offset, 75, 100, 90), floor=125)
-        elif ambient is not None and gait_image is None:
+        elif parked is None and ambient is not None and gait_image is None:
             # Move the cap and leaf with the original head. Keep the lower
             # torso, diagonal strap and asymmetrical pouch anchored.
             head_x = ambient.head_x + ambient.heading * ambient.stride * 2.0
             head_y = ambient.head_y + abs(ambient.heading) * ambient.stride * 0.6
             if abs(head_x) + abs(head_y) >= 0.045:
+                head = (96 + head_x, 75 + head_y, 100, 90)
                 if detail is not None:
-                    detail = self._warp_head(detail, (96, 75, 100, 90), (96 + head_x, 75 + head_y, 100, 90), floor=125)
-                base = self._warp_head(base, (96, 75, 100, 90), (96 + head_x, 75 + head_y, 100, 90), floor=125)
+                    detail_head = head
+                    if pose_worker is not None and not self.pose_worker_failed:
+                        # Keep the decoded source until the paired layer has
+                        # completed, so even this frame can fall back intact.
+                        try:
+                            matrix = (a, b, 2*c, d, e, 2*f)
+                            if not self._smooth_edges and detail.size == (384, 416):
+                                detail_job = _submit_gaze(pose_worker, detail, head, matrix)
+                            else:
+                                # Edge smoothing needs neighbouring pixels
+                                # across the seam. Keep the full layer intact.
+                                make_head = partial(self._warp_head, detail, (96, 75, 100, 90), head, floor=125)
+                                detail_job = pose_worker.submit(_detail_gaze, make_head, matrix)
+                        except Exception:
+                            self._disable_parallel_pose()
+                base = self._warp_head(base, (96, 75, 100, 90), head, floor=125)
+        if (detail is not None and detail_head is None and action == "none"
+                and pose_worker is not None and not self.pose_worker_failed):
+            # The idle body still breathes with a stationary head. Its 2x
+            # layer is independent of the 1x grip pose and contains no Tk
+            # objects. Join it below before publishing or caching this frame.
+            try:
+                detail_job = pose_worker.submit(transform_pose, detail, detail.size, (a, b, 2*c, d, e, 2*f))
+            except Exception:
+                self._disable_parallel_pose()
         if prop is not None and 0 <= prop < len(self.props):
             base = base.copy()
             piece = self.props[prop]
@@ -1845,11 +2271,19 @@ class SpriteAnimator:
                     grounded = Image.new("RGBA", rendered.size)
                     grounded.paste(rendered, (0, shift))
                     rendered = grounded
+        if detail_job is not None:
+            try:
+                rendered.info["daily_detail"] = detail_job.result()
+            except Exception:
+                self._disable_parallel_pose()
+                detail_job = None
+        if detail_job is None and detail is not None:
+            if detail_head is not None:
+                detail = self._warp_head(detail, (96, 75, 100, 90), detail_head, floor=125)
+            rendered.info["daily_detail"] = transform_pose(detail, detail.size, (a, b, 2*c, d, e, 2*f))
         self.alpha = rendered.getchannel("A")
         if self.dense_token is not None:
             self.last_dense_pose = rendered
-        if detail is not None:
-            rendered.info["daily_detail"] = transform_pose(detail, detail.size, (a, b, 2*c, d, e, 2*f))
         if idle_key is not None:
             rendered.info["lulu_render"] = idle_key
             if single_pose_idle and len(self.idle_cache) >= 48:

@@ -27,9 +27,45 @@ class Rect:
     def contains(self, point: Point) -> bool:
         return self.x <= point.x < self.right and self.y <= point.y < self.bottom
 
+    def overlap(self, other: Rect) -> int:
+        width = min(self.right, other.right) - max(self.x, other.x)
+        height = min(self.bottom, other.bottom) - max(self.y, other.y)
+        return max(0, width) * max(0, height)
+
     def clamp(self, point: Point, width: int = 0, height: int = 0) -> Point:
         return Point(round(max(self.x, min(point.x, max(self.x, self.right-width)))),
                      round(max(self.y, min(point.y, max(self.y, self.bottom-height)))))
+
+
+def beside_pet(work: Rect, actor: Rect, width: int, height: int, *, gap=8, targets=(),
+               previous: Rect | None = None) -> Point:
+    """Prefer above or below Lulu. Use the sides or corners on short displays."""
+    middle = actor.x + (actor.width-width)//2
+    center = actor.y + (actor.height-height)//2
+    top, bottom = actor.y-height-gap, actor.bottom+gap
+    left, right = actor.x-width-gap, actor.right+gap
+    choices = ((middle, top), (middle, bottom), (left, center), (right, center),
+               (left, top), (right, top), (left, bottom), (right, bottom),
+               (work.x, work.y), (work.right-width, work.y),
+               (work.x, work.bottom-height), (work.right-width, work.bottom-height))
+    if previous is not None:
+        # Keep following on the same side while it still fits. A one-pixel
+        # step can otherwise send the hovered controls across the screen.
+        if previous.right <= actor.x:
+            choices = ((left, center), *choices)
+        elif previous.x >= actor.right:
+            choices = ((right, center), *choices)
+        elif previous.bottom <= actor.y:
+            choices = ((middle, top), *choices)
+        elif previous.y >= actor.bottom:
+            choices = ((middle, bottom), *choices)
+
+    def penalty(point):
+        card = Rect(point.x, point.y, width, height)
+        blocked = sum(card.contains(Point(t.x+t.width//2, t.y+t.height//2)) for t in targets)
+        return blocked, sum(card.overlap(zone) for zone in targets), card.overlap(actor)
+
+    return min((work.clamp(Point(x, y), width, height) for x, y in choices), key=penalty)
 
 
 @dataclass(frozen=True)

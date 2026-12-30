@@ -15,8 +15,24 @@ from lulu_pet.window_styles import bind_context_menu, overlay_background, set_pa
 class MacDesktopTests(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self._close_root)
         self.root.withdraw()
+
+    def _close_root(self):
+        if self.root.tk.call("info", "commands", "."):
+            self.root.destroy()
+
+    def test_quit_releases_the_bound_reopen_and_quit_commands(self):
+        from lulu_pet.macos import configure_application
+
+        owner = Mock()
+        owner.close.side_effect = self.root.destroy
+        configure_application(self.root, owner)
+        self.root.tk.call("::tk::mac::ReopenApplication")
+        owner._restore_interaction.assert_called_once()
+        self.root.tk.call("::tk::mac::Quit")
+        for name in ("::tk::mac::ReopenApplication", "::tk::mac::Quit"):
+            self.assertFalse(self.root.tk.call("info", "commands", name))
 
     def test_passthrough_survives_remapping_and_restores_native_input(self):
         from AppKit import NSApplication, NSWindowStyleMaskTitled

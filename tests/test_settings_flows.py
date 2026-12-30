@@ -13,17 +13,93 @@ import test_desktop_window_v3 as desktop_tests
 from lulu_pet.companion import Action, begin
 from lulu_pet.preferences import load_preferences, save_preferences
 from lulu_pet.session_presence import SessionPresence
+from window_test_support import fail_call
 
 
 class SettingsFlowTests(TestCase):
     tearDown = desktop_tests.DesktopWindowV3Tests.tearDown
 
+    def test_settings_wait_for_mapped_children_then_reveal_the_latest_page(self):
+        if self.root.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Win32 compositor")
+        seen = []
+        ready = False
+
+        def defer(window, *, revision):
+            def reveal():
+                s = self.window.settings_window
+                page = s.notebook.nametowidget(s.notebook.select())
+                seen.append(window.winfo_viewable() and page.winfo_ismapped())
+                return ready
+            return reveal
+
+        with patch("lulu_pet.settings_window.defer_window_visibility", new=defer):
+            self.window._open_settings("companion")
+            s = self.window.settings_window
+            self.root.update_idletasks()
+            if not s.pages["companion"].winfo_ismapped():
+                self.assertFalse(seen)
+            self.root.update()
+            self.assertTrue(seen and all(seen))
+            self.assertIsNotNone(s._reveal_job)
+            s.size_var.set(120)
+            self.window._open_settings("reminders")
+            self.assertIs(s, self.window.settings_window)
+            ready = True
+            self.root.after(35, self.root.quit)
+            self.root.mainloop()
+            self.assertIsNone(s._reveal_job)
+            self.assertIsNone(s._reveal)
+            self.assertTrue(all(seen))
+            self.assertEqual(s.notebook.select(), str(s.pages["reminders"]))
+            self.assertEqual(s.size_var.get(), 120)
+            self.assertTrue(s.dirty)
+
+    def test_closing_before_the_first_settings_paint_retires_queued_callbacks(self):
+        if self.root.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Win32 compositor")
+        for escape in (False, True):
+            with patch("lulu_pet.settings_window.defer_window_visibility", new=lambda _, **kw: lambda: False):
+                self.window._open_settings("companion")
+                s = self.window.settings_window
+                if escape:
+                    self.root.update_idletasks()
+                job = s._reveal_job
+                self.assertIsNotNone(job)
+                s.close(escape=escape)
+                self.assertNotIn(job, self.root.tk.call("after", "info"))
+                self.assertIsNone(s._reveal)
+                self.root.update()
+                self.assertIsNone(self.window.settings_window)
+                self.assertFalse(self.window.closed)
+
+    def test_a_failed_settings_reveal_releases_the_window_and_retry_uses_plain_mapping(self):
+        if self.root.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Win32 compositor")
+        attempts = []
+
+        def defer(_window, *, revision):
+            attempts.append(1)
+            def reveal():
+                raise OSError("simulated compositor failure")
+            return reveal
+
+        with patch("lulu_pet.settings_window.defer_window_visibility", new=defer):
+            with self.assertLogs("lulu_pet.settings_window", level="WARNING") as messages:
+                self.window._open_settings("companion")
+                self.root.update()
+            self.assertIsNone(self.window.settings_window)
+            self.assertIsNone(self.window.life.panel)
+            messages.records.clear()
+            self.window._open_settings("appearance")
+            self.root.update()
+            self.assertTrue(self.window.settings_window.window.winfo_viewable())
+            self.assertEqual(attempts, [1])
+
     def setUp(self):
         desktop_tests.DesktopWindowV3Tests.setUp(self)
         self.now = self.window.life.model.last_tick + 5
-        clock = patch("time.monotonic", side_effect=lambda: self.now)
-        clock.start()
-        self.addCleanup(clock.stop)
+        self.enterContext(patch("time.monotonic", new=lambda: self.now))
         self.window.life.presence = SessionPresence(lambda: True)
         self.window.companion = begin(self.window.companion, Action.NONE, self.now)
         self.window.next_display_check = self.now + 1000
@@ -108,7 +184,7 @@ class SettingsFlowTests(TestCase):
         w.tray.drain.return_value = []
         w._open_settings("companion")
         s = w.settings_window
-        with patch("lulu_pet.window_styles.set_passthrough"):
+        with patch("lulu_pet.window_styles.set_passthrough", new=Mock(return_value=None)):
             s.mode_vars["observation"].set(True)
             s.apply()
             self.assertIn("纯观赏", s.story_hint.cget("text"))
@@ -216,7 +292,7 @@ class SettingsFlowTests(TestCase):
         before = w.paused_at
         self.advance(3)
         s.mode_vars["observation"].set(True)
-        with patch("lulu_pet.window_styles.set_passthrough") as native:
+        with patch("lulu_pet.window_styles.set_passthrough", new=Mock(return_value=None)) as native:
             s.apply()
             native.assert_called_once_with(self.root, True)
         self.assertTrue(w.observation)
@@ -359,6 +435,42 @@ class SettingsFlowTests(TestCase):
             w._settings_shortcut(None)
             settings.assert_not_called()
 
+    def test_escape_on_pet_during_settings_focus_transfer_only_closes_editor(self):
+        w = self.window
+        self.invoke(w.menu, "生活提醒")
+        s = w.settings_window
+        before = w.life.model.options
+        s.reminders.water_minutes.set("47")
+        self.root.focus_force()
+        self.root.update()
+        self.assertIs(self.root.focus_get(), self.root)
+        with patch.object(w, "close") as close:
+            self.root.event_generate("<Escape>")
+            self.root.update()
+            self.assertIsNone(w.settings_window)
+            self.assertEqual(w.life.model.options, before)
+            self.root.event_generate("<Escape>")
+            close.assert_not_called()
+            self.root.event_generate("<KeyRelease-Escape>")
+            self.root.event_generate("<Escape>")
+            close.assert_called_once_with()
+
+    def test_escape_returned_to_parent_dismisses_preview_before_draft(self):
+        w = self.window
+        self.invoke(w.menu, "生活提醒")
+        s = w.settings_window
+        s.reminders.water_minutes.set("47")
+        s.reminders.preview_button.invoke()
+        self.root.update()
+        self.assertIsNotNone(w.life.preview)
+        with patch.object(w, "close") as close:
+            w._on_escape(None)
+            close.assert_not_called()
+        self.assertIsNone(w.life.preview)
+        self.assertIs(w.settings_window, s)
+        self.assertEqual(s.reminders.water_minutes.get(), "47")
+        self.assertTrue(s.dirty)
+
     def test_escape_watch_sleeps_while_unfocused_and_resumes_only_for_a_held_key(self):
         from lulu_pet import window_styles
         if window_styles.os.name != "nt":
@@ -370,7 +482,7 @@ class SettingsFlowTests(TestCase):
         self.root.deiconify()
         w.label.focus_force()
         self.root.update()
-        with patch.object(w, "_on_close") as close, \
+        with patch.object(w, "_on_close", new=Mock(return_value=None)) as close, \
                 patch.object(window_styles._mouse_api(), "GetKeyState", return_value=-32768) as key:
             w.label.event_generate("<Escape>")
             close.assert_called_once()
@@ -619,9 +731,9 @@ class SettingsFlowTests(TestCase):
         s = w.settings_window
         with TemporaryDirectory() as folder:
             path = Path(folder)/"profile.json"
-            with patch.object(w, "settings_path", path), patch.object(s, "on_apply", wraps=s.on_apply) as resize:
+            with patch.object(w, "settings_path", path), patch.object(s, "on_apply", new=Mock(wraps=s.on_apply)) as resize:
                 s.size_buttons[120].invoke()
-                with patch("lulu_pet.pet_window.save_preferences", side_effect=PermissionError("blocked")):
+                with patch("lulu_pet.pet_window.save_preferences", new=fail_call(PermissionError, "blocked")):
                     with self.assertLogs("lulu_pet.pet_window", level="WARNING"):
                         s.apply_button.invoke()
                 self.assertFalse(path.exists())
@@ -639,7 +751,7 @@ class SettingsFlowTests(TestCase):
         w = self.window
         self.invoke(w.menu, "生活提醒")
         with TemporaryDirectory() as folder, patch.object(w, "settings_path", Path(folder)/"profile.json"):
-            with (patch("lulu_pet.pet_window.save_preferences", side_effect=PermissionError("locked")),
+            with (patch("lulu_pet.pet_window.save_preferences", new=fail_call(PermissionError, "locked")),
                   self.assertLogs("lulu_pet.pet_window", level="WARNING")):
                 w.life.panel.done_buttons["water"].invoke()
                 deadline = w.life.model.next_due("water")
@@ -692,9 +804,10 @@ class SettingsFlowTests(TestCase):
         with TemporaryDirectory() as folder, patch.object(w, "settings_path", Path(folder)/"profile.json"):
             save_preferences(w.settings_path, Preferences(size_percent=140))
             original = w.settings_path.read_bytes()
-            error = PreferencesError("temporarily blocked")
-            error.__cause__ = PermissionError("busy")
-            with (patch("lulu_pet.pet_window.load_preferences", side_effect=error),
+            def blocked(*args, **kwargs):
+                raise PreferencesError("temporarily blocked") from PermissionError("busy")
+
+            with (patch("lulu_pet.pet_window.load_preferences", new=blocked),
                   self.assertLogs("lulu_pet.pet_window", level="WARNING")):
                 w.life.persist(self.now)
             self.assertIn("重试", w.settings_window.message.cget("text"))
@@ -709,7 +822,7 @@ class SettingsFlowTests(TestCase):
         self.invoke(w.menu, "生活提醒")
         s = w.settings_window
         with TemporaryDirectory() as folder, patch.object(w, "settings_path", Path(folder)/"profile.json"):
-            with (patch("lulu_pet.pet_window.save_preferences", side_effect=PermissionError("locked")),
+            with (patch("lulu_pet.pet_window.save_preferences", new=fail_call(PermissionError, "locked")),
                   self.assertLogs("lulu_pet.pet_window", level="WARNING")):
                 s.reminders.mute_buttons[30].invoke()
                 self.assertTrue(s.unsaved)
@@ -733,7 +846,7 @@ class SettingsFlowTests(TestCase):
         s = w.settings_window
         with TemporaryDirectory() as folder, patch.object(w, "settings_path", Path(folder)/"profile.json"):
             s.size_buttons[120].invoke()
-            with (patch("lulu_pet.pet_window.save_preferences", side_effect=PermissionError("locked")),
+            with (patch("lulu_pet.pet_window.save_preferences", new=fail_call(PermissionError, "locked")),
                   self.assertLogs("lulu_pet.pet_window", level="WARNING")):
                 s.apply()
             self.assertTrue(s.unsaved)
@@ -760,7 +873,7 @@ class SettingsFlowTests(TestCase):
             self.assertIn("喝水", error)
             s.reminders.notebook.select(0)
             self.root.update()
-            with (patch("lulu_pet.pet_window.save_preferences", side_effect=PermissionError("locked")),
+            with (patch("lulu_pet.pet_window.save_preferences", new=fail_call(PermissionError, "locked")),
                   self.assertLogs("lulu_pet.pet_window", level="WARNING")):
                 s.reminders.done_buttons["water"].invoke()
                 self.root.update()
@@ -865,6 +978,91 @@ class SettingsFlowTests(TestCase):
         self.assertTrue(w.state.paused)
         self.assertFalse(s.dirty)
 
+    def test_companion_preview_explains_when_a_work_break_cannot_fit(self):
+        w = self.window
+        self.invoke(w.menu, "生活提醒")
+        s, p = w.settings_window, w.life.panel
+        before = deepcopy(w.life.model.__dict__)
+        initial = s.mode_summary.get()
+        s.mode_vars["work"].set(True)
+        p.rest_interval.set("90")
+        p.start.set("23:30")
+        p.end.set("00:30")
+        p.schedule.set(True)
+        for text in (s.mode_summary.get(), p.work_button.cget("text")):
+            self.assertIn("短于 60 分钟", text)
+            self.assertNotIn("每 90 分钟", text)
+        p.rest_interval.set("60")
+        self.assertIn("短于 60 分钟", s.mode_summary.get())
+        p.rest_interval.set("59")
+        self.assertIn("休息间隔 59 分钟", s.mode_summary.get())
+        self.assertIn("每 59 分钟", p.work_button.cget("text"))
+        p.end.set("23:31")
+        self.assertIn("延长", s.mode_summary.get())
+        self.assertIn("延长", p.work_button.cget("text"))
+        p.end.set("23:")
+        self.assertIn("请检查提醒时段", s.mode_summary.get())
+        p.end.set("23:30")
+        self.assertIn("休息间隔 59 分钟", s.mode_summary.get())
+        p.rest_interval.set("0")
+        self.assertIn("未开启休息提醒", s.mode_summary.get())
+        s.revert()
+        self.assertEqual(s.mode_summary.get(), initial)
+        self.assertFalse(s.dirty)
+        self.assertEqual(w.life.model.__dict__, before)
+
+    def test_only_editing_the_work_window_marks_its_summary_as_a_draft(self):
+        w = self.window
+        w._open_settings("companion")
+        s, p = w.settings_window, w.life.panel
+        s.mode_vars["work"].set(True)
+        p.rest_interval.set("60")
+        s.apply()
+        self.assertIn("当前", s.mode_summary.get())
+        p.start.set("09:00")
+        p.end.set("10:00")
+        p.schedule.set(True)
+        self.assertIn("应用后", s.mode_summary.get())
+        self.assertIn("短于 60 分钟", s.mode_summary.get())
+        self.assertFalse(w.life.model.options.schedule_enabled)
+        s.apply()
+        self.assertNotIn("应用后", s.mode_summary.get())
+        self.assertIn("短于 60 分钟", s.mode_summary.get())
+        self.assertTrue(w.life.model.options.schedule_enabled)
+        self.assertEqual(w.work_buddy.break_minutes, 60)
+
+    def test_weekday_only_and_incomplete_hours_match_the_apply_rules(self):
+        w = self.window
+        w._open_settings("companion")
+        s, p = w.settings_window, w.life.panel
+        s.mode_vars["work"].set(True)
+        p.rest_interval.set("35")
+        s.apply()
+        p.weekdays.set(True)
+        self.assertIn("应用后", s.mode_summary.get())
+        self.assertFalse(w.life.model.options.weekdays_only)
+        s.revert()
+        self.assertNotIn("应用后", s.mode_summary.get())
+        self.assertFalse(p.weekdays.get())
+        p.weekdays.set(True)
+        s.apply()
+        self.assertNotIn("应用后", s.mode_summary.get())
+        self.assertTrue(w.life.model.options.weekdays_only)
+        p.schedule.set(True)
+        p.end.set("23:")
+        p.schedule.set(False)
+        self.assertIn("请检查提醒时段", s.mode_summary.get())
+        self.assertIn("请检查提醒时段", p.work_button.cget("text"))
+        self.assertIn("检查时间", p.hours_hint.cget("text"))
+        s.apply()
+        self.assertTrue(s.dirty)
+        self.assertEqual(p.end.get(), "23:")
+        p.end.set("23:30")
+        self.assertIn("每 35 分钟", p.work_button.cget("text"))
+        s.apply()
+        self.assertFalse(s.dirty)
+        self.assertEqual(w.life.model.options.end_minute, 23*60+30)
+
     def test_dragging_across_monitors_rebases_the_untouched_screen_choice(self):
         from types import SimpleNamespace
         w = self.window
@@ -893,8 +1091,8 @@ class SettingsFlowTests(TestCase):
         w._open_settings()
         self.root.update()
         s = w.settings_window
-        with (patch.object(s, "_draw_size", wraps=s._draw_size) as paint,
-              patch.object(s.reminders, "refresh_schedule", wraps=s.reminders.refresh_schedule) as dates):
+        with (patch.object(s, "_draw_size", new=Mock(wraps=s._draw_size)) as paint,
+              patch.object(s.reminders, "refresh_schedule", new=Mock(wraps=s.reminders.refresh_schedule)) as dates):
             for percent in (121, 118, 105, 100, 92, 80, 80.2):
                 s.size_var.set(percent)
                 self.assertEqual(s.size_text.get(), f"{round(percent)}%")
@@ -936,9 +1134,9 @@ class SettingsFlowTests(TestCase):
         s.reminders.water_minutes.set("47")
         job = s._preview_job
         self.assertIn(job, self.root.tk.call("after", "info"))
-        with (patch.object(s, "_draw_size", wraps=s._draw_size) as paint,
-              patch.object(s, "on_apply", wraps=s.on_apply) as apply,
-              patch.object(s, "on_reminders", wraps=s.on_reminders) as timers):
+        with (patch.object(s, "_draw_size", new=Mock(wraps=s._draw_size)) as paint,
+              patch.object(s, "on_apply", new=Mock(wraps=s.on_apply)) as apply,
+              patch.object(s, "on_reminders", new=Mock(wraps=s.on_reminders)) as timers):
             self.root.after(0, s.apply)
             s.close(escape=True)
             self.assertTrue(s.closed)

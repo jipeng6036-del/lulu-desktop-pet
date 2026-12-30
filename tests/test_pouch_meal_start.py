@@ -30,6 +30,6 @@ class PouchMealStartTests(unittest.TestCase):
             render()
         with patch('time.monotonic',return_value=100):
             pet._on_press(self.event(60,145))
-        with patch('time.monotonic',return_value=100.12), patch.object(pet,'_show_current_frame',side_effect=observe):
+        with patch('time.monotonic',return_value=100.12), patch.object(pet,'_show_current_frame',new=observe):
             pet._on_release(self.event(60,145))
         self.assertEqual(actions,[Action.FEED])

@@ -3,10 +3,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from lulu_pet.movement import Point
+from lulu_pet.ambient_motion import AmbientMotion
 from lulu_pet.companion import Action, Companion
 from lulu_pet.bond import Bond
 from lulu_pet.pet_state import PetMood, PetState, start_chase
 from lulu_pet.pet_window import PetWindow
+from lulu_pet.pointer_play import PointerPlay
 from lulu_pet.preferences import Preferences
 from lulu_pet.motion_feel import LiveTouch, MotionFeel, TouchFeel
 from lulu_pet.work_buddy import WorkBuddy
@@ -40,11 +42,13 @@ class PetWindowInteractionTests(unittest.TestCase):
         self.window.basket_game = None
         self.window.pending_fetch = False
         self.window.motion_feel = MotionFeel(100)
+        self.window.ambient_motion = AmbientMotion(100)
         self.window.touch_feel = TouchFeel(100)
         self.window.live_touch = LiveTouch()
         self.window.work_buddy = WorkBuddy.new(100)
         self.window.director=ActionDirector(Path(__file__).resolve().parents[1]/"assets/lulu")
         self.window.pointer_trail=PointerTrail()
+        self.window.pointer_play = PointerPlay()
         self.window.pet_toss=None
         self.window.render_scale=1.0
         self.window.confine_screen=True

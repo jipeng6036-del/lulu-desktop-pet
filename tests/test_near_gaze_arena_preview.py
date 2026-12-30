@@ -45,7 +45,7 @@ class NearFacePreviewTests(unittest.TestCase):
         root = self.pet.root
         cursor = Point(self.pet.label.winfo_rootx() + round(x * self.pet.render_scale),
                        self.pet.label.winfo_rooty() + round(y * self.pet.render_scale))
-        with patch("lulu_pet.pet_window.desktop_pointer", return_value=cursor), \
+        with patch("lulu_pet.pet_window.desktop_pointer", new=lambda _: cursor), \
              patch("time.monotonic", return_value=at):
             self.pet._advance_motion()
             root.after_cancel(self.pet.motion_job)

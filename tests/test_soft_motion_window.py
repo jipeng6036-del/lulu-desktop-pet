@@ -13,6 +13,7 @@ from lulu_pet.pet_window import PetWindow
 from lulu_pet.session_presence import SessionPresence
 from lulu_pet.work_buddy import WorkBuddy
 from lulu_pet.fetch_game import FetchPhase
+from window_test_support import capture_callback_errors
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets" / "lulu"
@@ -22,8 +23,7 @@ class SoftMotionWindowTests(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
         self.root.withdraw()
-        self.errors = []
-        self.root.report_callback_exception = lambda *args: self.errors.append(args)
+        self.errors = capture_callback_errors(self.root)
         self.window = PetWindow(self.root, ASSETS)
         self.root.deiconify()
         self.root.update_idletasks()

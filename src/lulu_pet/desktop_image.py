@@ -1,10 +1,15 @@
 """Prepare sprite frames for native desktop overlays."""
 
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
+import logging
+from threading import Lock
+import zlib
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-from lulu_pet.clip_library import ClipLibrary
+from lulu_pet.clip_library import PAGE_CACHE_LIMIT, ClipLibrary
+from lulu_pet.expression_art import LONG_EXPRESSIONS, PREPARED_EXPRESSIONS, SINGLE_BODY_EXPRESSIONS, expression_detail
 
 
 ALPHA_CUTOFF = 96
@@ -160,9 +165,59 @@ def _correct_matte(output, origin, local, core, mask, bounds):
         output.paste(bleed.crop(centre), destination, weight.crop(centre))
 
 
-def color_key_image(image: Image.Image) -> Image.Image:
+def _clear_detached_pixels(mask: Image.Image) -> None:
+    """Remove tiny, disconnected hits left by scaling a single silhouette."""
+    width, height = mask.size
+    # A downsampled contour can separate from the shoulder without
+    # shrinking by the same ratio as the body. Keep a 3x3 minimum.
+    limit = max(9, round(9 * width * height / (192 * 208)))
+    pixels = mask.tobytes()
+    groups = {}
+    previous = []
+    # Work on opaque horizontal runs, not individual pixels. Even at high
+    # DPI most rows have just one run. A diagonal contact still counts.
+    for y in range(height):
+        line = y * width
+        right = line + width
+        row = []
+        start = pixels.find(255, line, right)
+        while start >= 0:
+            end = pixels.find(0, start, right)
+            if end < 0:
+                end = right
+            left, stop = start - line, end - line
+            group = None
+            for x1, x2, parent in previous:
+                if x2 < left or x1 > stop:
+                    continue
+                if group is None:
+                    group = parent
+                elif group != parent:
+                    # Two tips can join lower down. Only these two rows
+                    # can still contribute neighbours on future scans.
+                    groups[group].extend(groups.pop(parent))
+                    for span in previous + row:
+                        if span[2] == parent:
+                            span[2] = group
+            if group is None:
+                group = start
+                groups[group] = []
+            groups[group].append((left, y, stop))
+            row.append([left, stop, group])
+            start = pixels.find(255, end, right)
+        previous = row
+    if len(groups) > 1:
+        for spans in groups.values():
+            if sum(stop - left for left, _, stop in spans) <= limit:
+                for left, y, stop in spans:
+                    mask.paste(0, (left, y, stop, y+1))
+
+
+def color_key_image(image: Image.Image, *, single_body=False) -> Image.Image:
     output = image.copy()
     mask = image.getchannel("A").point(ALPHA_TABLE)
+    if single_body:
+        _clear_detached_pixels(mask)
     bounds = mask.getbbox()
     if bounds:
         # One transparent row/column is enough for Pillow's replicated
@@ -227,9 +282,9 @@ def _remove_dark_fringe(image: Image.Image, alpha: Image.Image) -> Image.Image:
 
 
 def prepare_actor_frame(image: Image.Image, *, color_key: bool, contact: float = 1.0,
-                        shift=(0, 0), floor_offset=(0, 0)):
+                        shift=(0, 0), floor_offset=(0, 0), single_body=False):
     if color_key:
-        image = color_key_image(image)
+        image = color_key_image(image, single_body=single_body)
     if shift != (0, 0):
         canvas = Image.new("RGBA", image.size)
         canvas.paste(image, shift)
@@ -242,36 +297,143 @@ def prepare_actor_frame(image: Image.Image, *, color_key: bool, contact: float =
     return mask, contact_shadow(image, contact=contact, offset=floor_offset)
 
 
+class _ExpressionLoop:
+    """Worker-owned frames for one loop at one scale, never Tk objects."""
+
+    # Spend the worker's existing page budget on the finished pixels instead.
+    LIMIT = PAGE_CACHE_LIMIT * 384 * 416 * 4
+
+    def __init__(self, name, size, count, keep, waiting_arm, version):
+        self.key = name, size, count, keep, waiting_arm, version
+        self.waiting_arm = waiting_arm
+        self.size = size
+        self.count = count
+        self.keep = keep
+        self.enabled = (name in LONG_EXPRESSIONS and 0 < keep < count
+                        and size[0] <= 384 and size[1] <= 416)
+        self.packed = {}
+        self.used = 0
+        self.failed = False
+
+    def invalidate(self):
+        self.failed = True
+        self.packed.clear()
+        self.used = 0
+
+    def restore(self, index):
+        packed = self.packed.get(index)
+        if packed is None:
+            return None
+        raw = zlib.decompress(packed)
+        split = self.size[0] * self.size[1]
+        return Image.frombytes("L", self.size, raw[:split]), Image.frombytes("RGBA", self.size, raw[split:])
+
+    def remember(self, index, mask, image):
+        # Tk keeps these evenly spaced poses as photos. Save only the gaps.
+        if index * self.keep % self.count < self.keep or self.used >= self.LIMIT:
+            return
+        packed = zlib.compress(mask.tobytes() + image.tobytes(), level=1)
+        if self.used + len(packed) <= self.LIMIT:
+            self.packed[index] = packed
+            self.used += len(packed)
+
+
+class _PageRequest(Future):
+    def __init__(self, version):
+        super().__init__()
+        self.version = version
+
+
 class DetailLookahead:
-    """Prepare a short run of unmodified detail pages away from the Tk thread."""
+    """Prepare a bounded run of display-ready frames away from the Tk thread."""
 
     LIMIT = 6
 
     def __init__(self, clips: ClipLibrary, sequence: tuple[str, ...], *, color_key: bool = True) -> None:
         # Each thread owns its archive handles and page cache.
-        self._clips = ClipLibrary(clips.root)
+        self._source = clips
+        self._clips = clips.detail_reader()
+        self._failures = clips.detail_failures
         self._sequence = sequence
         self._color_key = color_key
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Lulu-detail")
         self._pending = {}
+        self._loop = None
+        self._waiting = OrderedDict()
+        self._lock = Lock()
+        self._draining = False
+        self._retire = False
+        self._disabled = False
+        self._executor = None
+        try:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Lulu-detail")
+        except (OSError, RuntimeError):
+            self._disable()
 
-    def _prepare(self, token, size):
+    def _disable(self):
+        # Decoding ahead is optional. A missing page can retry on a later
+        # frame, but a broken worker must not take down the Tk frame loop.
+        with self._lock:
+            self._disabled = True
+            busy = self._draining
+        self.clear()
+        if self._executor is not None:
+            # A running or scheduled drain owns its handles until it exits.
+            self._executor.shutdown(wait=False)
+        if not busy:
+            self._clips.close()
+        logging.getLogger(__name__).warning("Detail worker unavailable. Rendering on demand.", exc_info=True)
+
+    def _prepare(self, token, size, pose=None, loop=None):
+        if loop is not None and loop.failed:
+            return None
+        if loop is not None and loop.enabled:
+            cached = loop.restore(token[1])
+            if cached is not None:
+                return cached
         image = self._clips.detail_page(*token)
         if image is None:
+            if loop is not None:
+                # The page reader retires the entire damaged archive. Do
+                # not mix a previous packed page with its fallback atlas.
+                loop.invalidate()
             return None
-        return prepare_actor_frame(resize_sprite(image, size), color_key=self._color_key)
+        if loop is not None and loop.enabled:
+            self._clips.trim_pages(0)
+        if loop is not None and loop.waiting_arm is not None:
+            image = loop.waiting_arm.apply(image)
+        elif pose is not None:
+            image = expression_detail(pose, image)
+        ready = prepare_actor_frame(resize_sprite(image, size), color_key=self._color_key,
+                                    single_body=token[0] in SINGLE_BODY_EXPRESSIONS)
+        if loop is not None and loop.enabled:
+            loop.remember(token[1], *ready)
+        return ready
 
     def take(self, token, size):
+        self._release_failed_archives()
         future = self._pending.pop((token, size), None)
         if future is None:
             return None
         if future.done():
-            return future.result()
+            try:
+                result = future.result()
+                if future.version != self._source.detail_version(token[0]):
+                    return None
+                if self._loop is not None and self._loop.failed:
+                    return None
+                return result
+            except Exception:
+                self._disable()
+                return None
         # A late decode must never hold up the current Tk render.
-        future.cancel()
+        self._cancel(future)
         return None
 
     def request_after(self, token, size, sequence=None):
+        if self._disabled:
+            return
+        if self._loop is not None:
+            self.clear()
         name, index = token
         needed = []
         sequence = self._sequence if sequence is None else sequence
@@ -284,18 +446,126 @@ class DetailLookahead:
             needed.extend(((clip, frame), size) for frame in range(start, stop))
             if len(needed) == self.LIMIT:
                 break
-        for key in self._pending.keys() - set(needed):
-            self._pending.pop(key).cancel()
+        self._queue(needed)
+
+    def request_expression(self, token, size, cached, *, keep=0, waiting_arm=None):
+        """Follow the expression loop without rendering cached Tk photos twice."""
+        if self._disabled:
+            return
+        name, index = token
+        count = self._source.count(name)
+        if name not in PREPARED_EXPRESSIONS or type(count) is not int or count < 2:
+            self.clear()
+            return
+        key = (name, size, count, keep, waiting_arm if name == "expression-waiting" else None,
+               self._source.detail_version(name))
+        if self._loop is None or self._loop.key != key:
+            # A running job keeps its old loop. No late result can write
+            # into the new clip's store, even at the same display scale.
+            self.clear()
+            self._loop = _ExpressionLoop(*key)
+        if self._loop.failed:
+            self._queue(())
+            return
+        poses = ((name, (index + offset) % count) for offset in range(1, min(count, self.LIMIT+1)))
+        self._queue([(pose, size) for pose in poses if pose not in cached])
+
+    def _queue(self, needed):
+        self._release_failed_archives()
+        if self._disabled:
+            return
+        versions = {name: self._source.detail_version(name) for name in {key[0][0] for key in needed}}
+        for key in tuple(self._pending):
+            if key not in needed or self._pending[key].version != versions[key[0][0]]:
+                self._cancel(self._pending.pop(key))
+        jobs = []
         for key in needed:
             if key not in self._pending:
-                self._pending[key] = self._executor.submit(self._prepare, *key)
+                args = key
+                if self._loop is not None:
+                    # A corrected HD pose also needs its matching 1x actor.
+                    # Snapshot only already decoded frames on the UI thread.
+                    base = self._source.copy_loaded_frame(key[0])
+                    if base is None:
+                        continue
+                    args = (*key, base, self._loop)
+                future = self._pending[key] = _PageRequest(versions[key[0][0]])
+                jobs.append((future, args))
+        if jobs:
+            self._schedule(jobs)
+
+    def _schedule(self, jobs=(), *, retire=False):
+        # Cancelling an executor Future alone leaves its work item (including
+        # the pose copy) in the executor's queue until the decoder is free.
+        # Only submit a drain. The UI can drop obsolete inputs immediately.
+        with self._lock:
+            self._waiting.update(jobs)
+            self._retire |= retire
+            if self._draining:
+                return
+            self._draining = True
+        try:
+            self._executor.submit(self._drain)
+        except (OSError, RuntimeError):
+            with self._lock:
+                self._draining = False
+            self._disable()
+
+    def _cancel(self, future):
+        with self._lock:
+            self._waiting.pop(future, None)
+        future.cancel()
+
+    def _drain(self):
+        while True:
+            with self._lock:
+                if self._disabled:
+                    break
+                retire = self._retire
+                if retire:
+                    self._retire = False
+                elif self._waiting:
+                    future, args = self._waiting.popitem(last=False)
+                else:
+                    self._draining = False
+                    return
+            if retire:
+                # Prioritize release between poses. A separate executor task
+                # could wait behind a continuously replenished queue.
+                self._clips.release_stale_details()
+                continue
+            if future.set_running_or_notify_cancel():
+                try:
+                    name = args[0][0]
+                    result = self._prepare(*args) if future.version == self._clips.detail_version(name) else None
+                except Exception as error:
+                    future.set_exception(error)
+                else:
+                    future.set_result(result)
+                    del result
+            del future, args
+        self._clips.close()
+        with self._lock:
+            self._draining = False
+
+    def _release_failed_archives(self):
+        failures = self._source.detail_failures
+        if failures == self._failures or self._disabled:
+            return
+        self._failures = failures
+        self._source.release_stale_details()
+        self._schedule(retire=True)
 
     def clear(self):
+        self._release_failed_archives()
         for future in self._pending.values():
-            future.cancel()
+            self._cancel(future)
         self._pending.clear()
+        self._loop = None
 
     def close(self):
+        self._disabled = True
         self.clear()
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
         self._clips.close()

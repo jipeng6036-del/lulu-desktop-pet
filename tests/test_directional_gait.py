@@ -13,6 +13,29 @@ ASSETS=Path(__file__).resolve().parents[1]/"assets/lulu"
 
 
 class DirectionalMotionTests(unittest.TestCase):
+    def test_stroll_ankle_is_free_between_footfalls_and_planted_during_contact(self):
+        gait = GaitPlayer(ASSETS/"clips")
+        self.addCleanup(gait.clips.close)
+
+        def patch(phase, x, side="right"):
+            token = "gait-"+side, 13+2*PHASES+phase
+            pose = gait.clips.frame(token[0], token[1]/gait.clips.fps)
+            return gait.stroll_foot_patch(token, pose, x)
+
+        self.assertIsNone(patch(2, 112))
+        self.assertEqual(patch(2, 115)[1], (-3, 0))
+        self.assertIsNone(patch(7, 120))
+        self.assertIsNone(patch(9, 124))
+        self.assertIsNone(patch(13, 144))
+        self.assertIsNone(patch(0, 180, "left"))
+        for phase in (1, 2, 3):
+            adjustment = patch(phase, 180-4*phase, "left")
+            if adjustment:
+                self.assertLess(adjustment[0][0], 100)
+                self.assertLessEqual(abs(adjustment[1][0]), 6)
+        self.assertIsNone(patch(5, 160, "left"))
+        self.assertIsNone(gait.contact_key)
+
     def test_compact_pose_cache_reconstructs_the_same_visible_sprite(self):
         normal=ClipLibrary(ASSETS/"clips")
         compact=ClipLibrary(ASSETS/"clips",compact=True)

@@ -6,6 +6,7 @@ import random
 
 from lulu_pet.companion import Action, IDLE_PERFORMANCES
 from lulu_pet.behavior_options import BehaviorOptions
+from lulu_pet.pouch_invite import RETRY_AFTER
 
 
 DEFAULTS={
@@ -20,12 +21,12 @@ DEFAULTS={
 }
 
 FAMILIES = {
-    "tidy": {Action.BAG, Action.HAT, Action.HAT_TILT, Action.BAG_SEARCH, Action.WRONG_ITEM, Action.STOW, Action.CUP_ENTER},
+    "tidy": {Action.BAG, Action.HAT, Action.HAT_TILT, Action.BAG_SEARCH, Action.WRONG_ITEM, Action.STOW,
+             Action.CUP_ENTER, Action.POUCH_INVITE},
     "touch": {Action.WAVE, Action.HIGHFIVE, Action.NUZZLE},
     "play": {Action.INVITE_PLAY, Action.BALANCE, Action.GIFT_INVITE},
     "dance": {Action.INVITE_DANCE, Action.DANCE},
-    "calm": {Action.WORK_BREATHE, Action.WORK_NAP, Action.WORK_STRETCH,
-             Action.IDLE_LOOK, Action.IDLE_DOZE, Action.IDLE_POUCH, Action.IDLE_STRETCH, Action.IDLE_CHEEK},
+    "calm": {Action.WORK_BREATHE, Action.WORK_NAP, Action.WORK_STRETCH} | IDLE_PERFORMANCES,
 }
 
 
@@ -65,7 +66,7 @@ class ActionDirector:
         self.context_until+=delta
         self.last_used={key:value+delta for key,value in self.last_used.items()}
 
-    def choose(self,mode,now,favorite="pet",*,new_idle_first=False):
+    def choose(self,mode,now,favorite="pet",*,new_idle_first=False,allow_pouch=False):
         if mode=="idle" and self.context_at(now)!="idle":mode=self.context_at(now)
         fallback=DEFAULTS.get(mode,DEFAULTS["idle"])
         raw=self.pools.get(mode,fallback)
@@ -74,6 +75,9 @@ class ActionDirector:
                  if key in fallback and type(value) in (int,float) and 0<value<=100}
         if not weights:weights={Action(k):float(v) for k,v in fallback.items()}
         if mode=="story":
+            if (allow_pouch and not self.options.reduced_motion and favorite != "work"
+                    and now-self.last_used.get(Action.POUCH_INVITE, float("-inf")) >= RETRY_AFTER):
+                weights[Action.POUCH_INVITE] = 2
             preferred={"pet":Action.NUZZLE,"highfive":Action.HIGHFIVE,"fetch":Action.INVITE_PLAY}.get(favorite)
             if favorite == "dance":
                 weights[Action.INVITE_DANCE] = 3

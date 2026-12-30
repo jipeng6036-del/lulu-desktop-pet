@@ -28,6 +28,22 @@ class ReminderSchedulerTests(unittest.TestCase):
         self.assertEqual(self.advance_to(3600), ("water",))
         self.assertEqual(self.scheduler.next_due("toilet"), 5400)
 
+    def test_whole_intervals_survive_a_monotonic_clock_precision_boundary(self):
+        # Adding the interval crosses a power of two. The raw subtraction
+        # can be a fraction of a nanosecond above or below 3000 seconds.
+        for fraction in (.07, .08):
+            with self.subTest(fraction=fraction):
+                now = 1_048_073 + fraction
+                model = ReminderScheduler(now, self.wall, ReminderOptions(), rest_enabled=True, rest_minutes=50)
+                due = now + 3000
+                self.assertEqual(model.next_due("rest"), due)
+                self.assertEqual(model.remaining("rest", now), 3000)
+                self.assertEqual(model.remaining("rest", now+1), 2999)
+                self.assertAlmostEqual(model.remaining("rest", now+.125), 2999.875)
+                self.assertGreater(model.remaining("rest", due-.000001), 0)
+                self.assertEqual(model.remaining("rest", due), 0)
+                self.assertEqual(model.next_due("rest"), due)
+
     def test_due_items_merge_but_each_response_is_independent(self):
         self.scheduler.configure(replace(ReminderOptions(), toilet_minutes=60), 0, rest_minutes=60, rest_enabled=True)
         self.assertEqual(self.advance_to(3600), ("water", "toilet", "rest"))

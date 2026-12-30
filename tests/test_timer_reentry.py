@@ -15,6 +15,7 @@ from lulu_pet.life_reminders import ReminderOptions, ReminderScheduler, Reminder
 from lulu_pet.movement import Point
 from lulu_pet.preferences import load_preferences
 from lulu_pet.work_buddy import WorkBuddy
+from window_test_support import capture_callback_errors
 
 
 class NestedTimerTests(unittest.TestCase):
@@ -23,10 +24,9 @@ class NestedTimerTests(unittest.TestCase):
     def setUp(self):
         desktop.DesktopWindowV3Tests.setUp(self)
         self.addCleanup(self.window.close)
-        self.errors = []
-        self.root.report_callback_exception = lambda *args: self.errors.append(args)
+        self.errors = capture_callback_errors(self.root)
         self.now = self.window._now()
-        self.enterContext(patch("time.monotonic", side_effect=lambda: self.now))
+        self.enterContext(patch("time.monotonic", new=lambda: self.now))
         self.window.companion = begin(self.window.companion, Action.FEED, self.now)
 
     def tearDown(self):

@@ -45,7 +45,7 @@ class WorkTouchPreviewTests(unittest.TestCase):
         def observe():
             actions.append(self.pet.companion.action)
             paint()
-        with patch.object(self.pet, "_show_current_frame", side_effect=observe):
+        with patch.object(self.pet, "_show_current_frame", new=observe):
             self.act(101, self.pet._on_press, self.event())
         self.assertEqual(actions, [Action.PET])
 

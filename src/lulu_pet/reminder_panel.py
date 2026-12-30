@@ -152,6 +152,7 @@ class ReminderPanel:
         self.error, self.status = tk.StringVar(self.window), tk.StringVar(self.window)
         self.inputs = {}
         self.narrow = False
+        self.short = False
         self.stack_hours = False
         self.container = container = FormFrame(parent if self.embedded else self.window, padding=12)
         container.pack(fill="both", expand=True)
@@ -285,7 +286,8 @@ class ReminderPanel:
         self.interval_hint = self._interval_notice(times, columns=4)
         self.weekday_check = FormCheck(settings, text="仅周一至周五", variable=self.weekdays)
         self.weekday_check.grid(row=4, columnspan=3, sticky="w", pady=6)
-        FormCheck(settings, text="用「起身休息」代替如厕", variable=self.private).grid(row=5, columnspan=3, sticky="w", pady=6)
+        self.private_check = FormCheck(settings, text="用「起身休息」代替如厕", variable=self.private)
+        self.private_check.grid(row=5, columnspan=3, sticky="w", pady=6)
         ttk.Separator(settings).grid(row=6, columnspan=3, sticky="ew", pady=8)
         self.interval_label = FormLabel(settings, text="工作休息间隔（0 关闭）")
         self.interval_label.grid(row=7, column=0, sticky="w", pady=6)
@@ -316,6 +318,7 @@ class ReminderPanel:
             controls.pack(fill="x", pady=(10, 0))
             FormButton(controls, text="应用", command=self.apply).pack(side="left")
             FormButton(controls, text="关闭", command=self.close).pack(side="right")
+            keys.bind_actions(container)
             self.window.protocol("WM_DELETE_WINDOW", self.close)
             bind_escape(root, self.window, lambda event: self.close())
         if not self.embedded:
@@ -324,35 +327,49 @@ class ReminderPanel:
             point = area.clamp(Point(root.winfo_x()-width//2, root.winfo_y()-height//2), width, height)
             self.window.geometry(f"+{point.x}+{point.y}")
 
-    def adapt_width(self, width, *, narrow=False):
+    def adapt_width(self, width, *, narrow=False, slim=False, short=False):
         self.compact = width is not None
         self.narrow = narrow
+        self.short = short
         # Below a full time row's width, preserve the text size and the
         # seven weekday controls by reclaiming padding and stacking hints.
-        tight = self.stack_hours = narrow and width < self.body_font.measure("橘"*14) + 42
-        self.notebook.configure(style="Narrow.LuluReminder.TNotebook" if narrow else "LuluReminder.TNotebook")
+        tight = self.stack_hours = slim or (narrow and width < self.body_font.measure("橘"*14) + 42)
+        prefix = "Short." if short else "Narrow." if narrow else ""
+        self.notebook.configure(style=prefix+"LuluReminder.TNotebook")
         self.notebook.tab(0, text="概览" if tight else "下一次提醒")
-        self.container.configure(padding=(5, 12) if narrow else 12)
-        self.overview.configure(padding=(3 if tight else 6, 10) if narrow else 10)
+        self.notebook.tab(2, text="更多" if slim else "更多提醒")
+        margin = 2 if slim else 5 if narrow else 12
+        inset = 1 if slim else 3 if tight else 6 if narrow else 10
+        self.container.configure(padding=(margin, 2 if short else 12))
+        self.overview.configure(padding=(inset, 2 if short else 10))
+        self.size_label.master.pack_configure(pady=(0, 2 if short else 6))
         for section in self.edit_sections:
-            section.configure(padding=(4, 10) if tight else 10)
+            section.configure(padding=(2 if slim else 4, 10) if tight else 10)
         self.size_label.configure(text="样式" if narrow else "提醒样式")
+        self.size_label.pack_configure(padx=(0, 3 if slim else 8))
         self.preview_button.configure(text="预览" if tight else "预览提醒")
         for choice in self.size_buttons.values():
-            choice.configure(width=0 if narrow else 4)
+            choice.configure(width=0 if narrow else 4, padx=1 if slim else 4, pady=0 if short else 2)
+        self.private_check.configure(text="如厕改为「起身休息」" if slim else "用「起身休息」代替如厕")
+        self.mute_buttons[30].configure(text="半小时" if slim else "30分钟")
+        # The minute fields need three digits. Leave room for the unit
+        # beside the field even when the native spin arrows are wide.
+        for minutes in (self.water_minutes, self.toilet_minutes, self.rest_interval, self.rest_minutes,
+                        *self.extra_minutes.values()):
+            self.inputs[str(minutes)][1].configure(width=4 if slim else 7)
         for time_value in (self.start, self.end):
             self.inputs[str(time_value)][1].configure(width=6 if narrow else 7)
         self.hours_hint.grid_configure(row=1 if tight else 0, column=0 if tight else 3,
                                        columnspan=3 if tight else 1, padx=0 if tight else (8, 0))
         self.fixed_heading.configure(text="定点提醒\n按本地时间单独安排" if tight else "定点提醒 · 按本地时间单独安排")
-        for days in self.calendar_days.values():
-            for day in days:
-                button = self.inputs[str(day)][1]
-                button.configure(style="Compact.LuluSettings.TCheckbutton" if tight else "LuluSettings.TCheckbutton")
-        short = {"toilet": "如厕 /\n起身", "rest": "工作\n休息", "move": "起来\n活动"}
+        self._fit_calendar(tight, slim)
+        labels = {"toilet": "如厕 /\n起身", "rest": "工作\n休息", "move": "起来\n活动"}
         for kind, button in self.edit_buttons.items():
-            label = short.get(kind, self.edit_labels[kind]) if narrow else self.edit_labels[kind]
-            button.configure(text=f"{label}  ›")
+            label = labels.get(kind, self.edit_labels[kind]) if narrow else self.edit_labels[kind]
+            button.configure(text=f"{label} ›" if slim else f"{label}  ›")
+            button.grid_configure(sticky="new" if short else "ew")
+        for button in self._row_actions.values():
+            button.grid_configure(sticky="ne" if short else "e")
         self.refresh_work_label()
         self.refresh_schedule()
         wrap = width-64 if self.compact else self.body_font.metrics("linespace")*21
@@ -360,24 +377,40 @@ class ReminderPanel:
         self.preview_message.configure(wraplength=wrap)
         interval = "休息间隔（0 关闭）" if self.compact else "工作休息间隔（0 关闭）"
         self.interval_label.configure(text="休息间隔\n0 可关闭" if narrow else interval)
-        self.position_box.configure(width=9 if self.compact else 12)
+        self.position_box.configure(width=8 if slim else 9 if self.compact else 12)
         actions = (self.preview_button, *self.done_buttons.values(), *self.undo_buttons.values(), *self.mute_buttons.values(),
                    self.back_button, self.unmute_button, self.resume_rest_button)
         for button in actions:
             if button is not None:
                 button.configure(width=0 if self.compact else "",
                                  style="Compact.LuluSettings.TButton" if tight else "LuluSettings.TButton")
-        for button in self.day_presets.values():
-            button.configure(width=0 if self.compact else 10)
         # The wide form is measured at 20 characters on first open. Give
         # the middle column the remaining space when a new hint adds a row.
-        chars = (7 if tight else 9) if narrow else (10 if self.compact else 1)
+        chars = 5 if slim else (7 if tight else 9) if narrow else (10 if self.compact else 1)
+        wrap = self.emphasis_font.measure("240:00")+1 if slim else self.emphasis_font.measure("0"*chars)
         for kind, label in self.remaining_labels.items():
-            label.configure(width=chars, justify="center",
-                            wraplength=self.emphasis_font.measure("0"*chars) if self.compact else 0)
-            label.grid_configure(padx=(0 if tight else 3) if self.compact else 10)
+            label.configure(width=chars, justify="center", wraplength=wrap if self.compact else 0)
+            label.grid_configure(padx=(0 if tight else 3) if self.compact else 10,
+                                 sticky="new" if short else "ew")
             value = self.remaining[kind].get()
             self.remaining[kind].set(value.replace(" · ", "\n") if self.compact else value.replace("\n", " · "))
+
+    def _fit_calendar(self, tight, slim):
+        for hint in self.date_hints.values():
+            # Reserve a full line for "应用后 · 下周三" on narrow layouts.
+            hint.grid_configure(row=int(tight), column=0 if tight else 1, columnspan=3 if tight else 1,
+                                padx=0 if tight else 10)
+        columns = 4 if slim else 7
+        for days in self.calendar_days.values():
+            for index, day in enumerate(days):
+                button = self.inputs[str(day)][1]
+                button.configure(style="Compact.LuluSettings.TCheckbutton" if tight else "LuluSettings.TCheckbutton")
+                button.master.columnconfigure(index, weight=int(index < columns))
+                row, column = divmod(index, columns)
+                button.grid_configure(row=row, column=column)
+        for (_, text), button in self.day_presets.items():
+            caption = "周一至五" if slim and text == "周一至周五" else text
+            button.configure(text=caption, width=0 if self.compact else 10)
 
     def countdown_space(self):
         lines = self.emphasis_font.metrics("linespace")*2+4
@@ -421,6 +454,30 @@ class ReminderPanel:
         except ReminderInputError:
             return None
 
+    def schedule_hours(self):
+        """Return the draft hours, () for all day, or None for incomplete times."""
+        try:
+            # Both values are saved even if the limit is off. An unfinished
+            # time will still need correction before the draft can be applied.
+            hours = _time(self.start, "开始"), _time(self.end, "结束")
+        except ReminderInputError:
+            return None
+        return hours if self.schedule.get() else ()
+
+    def work_interval_warning(self, minutes):
+        if not minutes:
+            return ""
+        hours = self.schedule_hours()
+        if hours is None:
+            return "请检查提醒时段"
+        if hours:
+            span = (hours[1]-hours[0]) % 1440
+            if span == 1:
+                return "请延长提醒时段"
+            if 0 < span <= minutes:
+                return f"休息间隔需短于 {span} 分钟"
+        return ""
+
     def refresh_work_label(self):
         enabled, _ = self.edit_fields["rest"]
         if enabled is None:
@@ -431,7 +488,9 @@ class ReminderPanel:
         elif not minutes:
             hint = "间隔为 0 时不提醒"
         else:
-            hint = f"每 {minutes} 分钟提醒" if enabled.get() else f"开启后每 {minutes} 分钟提醒"
+            hint = self.work_interval_warning(minutes)
+            if not hint:
+                hint = f"每 {minutes} 分钟提醒" if enabled.get() else f"开启后每 {minutes} 分钟提醒"
         text = f"陪我工作\n{hint}" if self.narrow else f"陪我工作（{hint}）"
         if self.work_button.cget("text") != text:
             self.work_button.configure(text=text)
@@ -487,16 +546,18 @@ class ReminderPanel:
             row = 4+3*index
             header = InputRow(parent)
             header.grid(row=row, columnspan=3, sticky="ew")
-            self._enable(parent, label, self.extra_enabled[kind], parent=header).pack(side="left")
-            self._input(header, self.calendar_times[kind], parent).pack(side="right")
+            header.columnconfigure(1, weight=1)
+            self._enable(parent, label, self.extra_enabled[kind], parent=header).grid(row=0, column=0, sticky="w")
+            self._input(header, self.calendar_times[kind], parent).grid(row=0, column=2, sticky="e")
             hint = self.date_hints[kind] = FormLabel(header, anchor="e", justify="right", width=1)
-            hint.pack(side="right", fill="x", expand=True, padx=10)
+            hint.grid(row=0, column=1, sticky="ew", padx=10)
             hint.bind("<Configure>", self._wrap_hint)
             days = FormFrame(parent)
             days.grid(row=row+1, columnspan=3, sticky="ew", pady=(4, 5))
-            for weekday, variable in zip(TIME_LABELS, self.calendar_days[kind]):
+            for column, (weekday, variable) in enumerate(zip(TIME_LABELS, self.calendar_days[kind])):
                 button = FormCheck(days, text=weekday, variable=variable)
-                button.pack(side="left", expand=True, fill="x")
+                days.columnconfigure(column, weight=1)
+                button.grid(row=0, column=column, sticky="ew")
                 self.inputs[str(variable)] = parent, button
             presets = FormFrame(parent)
             presets.grid(row=row+2, columnspan=3, sticky="ew", pady=(0, 10))
@@ -579,14 +640,14 @@ class ReminderPanel:
         overnight = False
         span = 0
         hint = "未限定"
-        if self.schedule.get():
-            try:
-                start, end = _time(self.start, "开始"), _time(self.end, "结束")
-                overnight = start > end
-                span = (end-start) % 1440
-                hint = "次日结束" if overnight else "全天" if start == end else "当天结束"
-            except ReminderInputError:
-                hint = "检查时间"
+        hours = self.schedule_hours()
+        if hours is None:
+            hint = "检查时间"
+        elif hours:
+            start, end = hours
+            overnight = start > end
+            span = (end-start) % 1440
+            hint = "次日结束" if overnight else "全天" if start == end else "当天结束"
         weekday = "仅周一至周五"
         if overnight:
             weekday += "\n（按开始日）" if self.stack_hours else "（按开始日）"
@@ -690,7 +751,7 @@ class ReminderPanel:
         focused = str(old.tk.call("focus")) == str(old)
         old.state(["!pressed"])
         old.grid_remove()
-        new.grid()
+        new.grid(sticky="ne" if self.short else "e")
         if focused:
             new.update_idletasks()
             if not self.closed:

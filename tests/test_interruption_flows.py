@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import test_orange_relay_window as relay
 from lulu_pet.companion import Action, begin, sleep
+from lulu_pet.fetch_game import FetchPhase
 from lulu_pet.movement import Point
 from lulu_pet.pet_state import PetMood
 
@@ -16,9 +17,7 @@ class InterruptionTests(TestCase):
     def setUp(self):
         relay.OrangeRelayWindowTests.setUp(self)
         self.now = self.window._now()
-        self.clock = patch("time.monotonic", side_effect=lambda: self.now)
-        self.clock.start()
-        self.addCleanup(self.clock.stop)
+        self.enterContext(patch("time.monotonic", new=lambda: self.now))
         self.window.next_display_check = self.now + 1000
         self.root.update()
 
@@ -147,6 +146,89 @@ class InterruptionTests(TestCase):
         self.assertTrue(w.ambient_motion.returning_home)
         self.assertFalse(w.nap_after_return)
 
+    def _interrupt_roll_with_quiet(self, phase):
+        w = self.window
+        w._start_fetch("roll")
+        game = w.fetch_game
+        home = w.home_position
+        w.last_motion_at = self.now
+        for _ in range(500):
+            self.now += 1/30
+            w._tick_motion()
+            self.root.update_idletasks()
+            if game.phase == phase and abs(w.root.winfo_x()-game.origin.x) > 60:
+                break
+        self.assertEqual(game.phase, phase)
+        self.assertGreater(abs(w.root.winfo_x()-game.origin.x), 60)
+        w.quiet_var.set(True)
+        w._toggle_quiet()
+        self.assertTrue(w.state.quiet_mode)
+        self.assertIsNone(w.fetch_game)
+        self.assertFalse(w.toy_window.visible)
+        self.assertEqual(w.return_target, game.origin)
+        self.assertTrue(w.ambient_motion.returning_home)
+        self.assertEqual(w.home_position, home)
+        self.assertFalse(w.nap_after_return)
+        self.assertEqual(w.bond.games, 0)
+        return game.origin
+
+    def _check_quiet_return(self, phase):
+        w = self.window
+        origin = self._interrupt_roll_with_quiet(phase)
+        self.assertNotEqual(Point(w.root.winfo_x(), w.root.winfo_y()), origin)
+        for _ in range(210):
+            self.now += 1/30
+            w._tick_motion()
+            self.root.update_idletasks()
+            if w.return_target is None:
+                break
+        self.assertIsNone(w.return_target)
+        self.assertFalse(w.ambient_motion.returning_home)
+        self.assertEqual(Point(w.root.winfo_x(), w.root.winfo_y()), origin)
+        self.assertEqual(w.bond.games, 0)
+
+    def test_switch_to_quiet_while_chasing_the_orange_walks_home(self):
+        self._check_quiet_return(FetchPhase.CHASE)
+
+    def test_switch_to_quiet_while_picking_up_walks_home(self):
+        self._check_quiet_return(FetchPhase.PICKUP)
+
+    def test_switch_to_quiet_while_carrying_walks_home(self):
+        self._check_quiet_return(FetchPhase.CARRY)
+
+    def test_quiet_return_uses_the_walking_pose_and_yields_to_a_real_drag(self):
+        w = self.window
+        origin = self._interrupt_roll_with_quiet(FetchPhase.PICKUP)
+        strides = []
+        for _ in range(12):
+            self.now += 1/30
+            w._tick_motion()
+            w._show_current_frame()
+            self.root.update_idletasks()
+            strides.append(w.ambient_motion.stride)
+        self.assertGreater(max(strides), .1)
+        press = self.press_body()
+        w._on_press(press)
+        self.lift_and_release(press)
+        self.assertIsNone(w.return_target)
+        self.assertNotEqual(w.home_position, origin)
+        self.assertEqual(w.bond.games, 0)
+
+    def test_quiet_during_pointer_chase_keeps_a_single_trip_back(self):
+        w = self.window
+        w._chase_from_menu()
+        origin = w.chase_origin
+        self.assertIsNotNone(origin)
+        w._place(Point(origin.x-120, origin.y))
+        self.root.update_idletasks()
+        for enabled in (True, False):
+            w.quiet_var.set(enabled)
+            w._toggle_quiet()
+            self.assertEqual(w.return_target, origin)
+            self.assertIsNone(w.chase_origin)
+            self.assertFalse(w.nap_after_return)
+            self.assertTrue(w.ambient_motion.returning_home)
+
     def test_all_games_reflect_busy_or_feeding_state_in_the_menu(self):
         w = self.window
         menu = w.games_menu
@@ -208,7 +290,7 @@ class InterruptionTests(TestCase):
         def record():
             paints.append((w.state.paused, w.fetch_game is not None))
             render()
-        with patch.object(w, "_show_current_frame", side_effect=record):
+        with patch.object(w, "_show_current_frame", new=record):
             w._start_fetch("basket")
         self.assertNotIn((True, False), paints)
         self.assertFalse(w.state.paused)

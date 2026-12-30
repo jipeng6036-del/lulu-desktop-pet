@@ -36,6 +36,8 @@ def settings_styles(window, body, emphasis):
     accent = "#185d56"
     style.configure("LuluSettings.TFrame", background=PAPER)
     style.configure("LuluSettings.TLabel", background=PAPER, foreground=INK, font=body)
+    style.configure("Record.LuluSettings.TFrame", background="#ebf3f0")
+    style.configure("Record.LuluSettings.TLabel", background="#ebf3f0")
     style.configure("LuluSettings.TCheckbutton", background=PAPER, foreground=INK, font=body)
     style.map("LuluSettings.TCheckbutton", foreground=[("disabled", SUBTLE), ("active", accent)])
     style.configure("LuluSettings.TButton", font=body, padding=(7, 4))
@@ -46,7 +48,10 @@ def settings_styles(window, body, emphasis):
         tab = name + ".TNotebook.Tab"
         style.configure(tab, font=font, padding=padding)
         style.map(tab, foreground=[("selected", accent), ("active", INK), ("!selected", SUBTLE)])
+    style.configure("Narrow.LuluSettings.TNotebook.Tab", padding=(5, 6))
     style.configure("Narrow.LuluReminder.TNotebook.Tab", padding=(4, 5))
+    style.configure("Short.LuluSettings.TNotebook.Tab", padding=(5, 3))
+    style.configure("Short.LuluReminder.TNotebook.Tab", padding=(4, 2))
     if window.tk.call("tk", "windowingsystem") != "win32" or "clam" not in style.theme_names():
         return
     # The Windows theme paints over a button's background. Reuse just the
@@ -93,6 +98,19 @@ class FormKeys:
         # A widget's Return binding runs before its toplevel shortcut.
         self._bind_apply(widget)
 
+    def bind_actions(self, parent):
+        """Keep a key held across Tab from activating a second control."""
+        for widget in parent.winfo_children():
+            if isinstance(widget, ttk.Button):
+                if not widget.bind("<KeyPress-space>"):
+                    self.bind_button(widget)
+            elif isinstance(widget, (ttk.Checkbutton, tk.Radiobutton)):
+                # Only Space selects these. Keep native arrow navigation.
+                widget.bind("<KeyPress-space>", self._press_button, add="+")
+            elif isinstance(widget, ttk.Entry) and not widget.bind("<KeyPress-space>"):
+                self.guard_field(widget)
+            self.bind_actions(widget)
+
     def guard_field(self, widget):
         # An edit link moves focus immediately. Its repeated spaces must
         # not replace the field's selection or toggle the new checkbox.
@@ -137,6 +155,57 @@ class InputRow(ttk.Frame):
             self.tk.call("event", "generate", focus, "<<RevealInput>>")
 
 
+class Disclosure(InputRow):
+    """Read-only content that expands without changing a settings draft."""
+
+    def __init__(self, page, keys, caption, close_caption):
+        super().__init__(page.body)
+        self.canvas = page.canvas
+        self.captions = caption, close_caption
+        self.expanded = False
+        self.columnconfigure(0, weight=1)
+        self.title = FormLabel(self, justify="left")
+        self.title.grid(row=0, column=0, sticky="w")
+        self.button = FormButton(self, text=caption, width=0, command=self.toggle)
+        self.button.grid(row=0, column=1, sticky="e")
+        keys.bind_button(self.button)
+        self.button.bind("<Next>", self._page)
+        self.button.bind("<Prior>", self._page)
+        self.details = FormFrame(self)
+        self.details.columnconfigure(0, weight=1)
+        self.details.grid(row=2, columnspan=2, sticky="ew", pady=(6, 0))
+        self.details.grid_remove()
+
+    def destroy(self):
+        super().destroy()
+        self.title = self.button = self.details = self.canvas = None
+
+    def _page(self, event):
+        if self.expanded and not event.state & 4:
+            if event.keysym == "Next":
+                self.canvas.yview_scroll(1, "pages")
+            else:
+                self.button.event_generate("<<RevealInput>>")
+            return "break"
+
+    def toggle(self):
+        self.expanded = not self.expanded
+        self.button.focus_set()
+        self.button.configure(text=self.captions[self.expanded])
+        if self.expanded:
+            self.details.grid()
+        else:
+            # A keyboard user can be reading the last row. Scroll back
+            # while the button is still mapped by the taller canvas item.
+            self.button.event_generate("<<RevealInput>>")
+            self.details.grid_remove()
+
+    def focus_bounds(self, widget):
+        # Keep the toggle and the start of the list together even when
+        # the full text cannot fit inside the scrolling page.
+        return self.winfo_rooty(), min(self.winfo_height(), self.canvas.winfo_height()-8)
+
+
 class InputGrid(InputRow):
     """Reveal the focused control's row, including taller adjacent labels."""
 
@@ -170,6 +239,11 @@ class SettingsPage(ttk.Frame):
         self.body.bind("<Configure>", self._layout)
         self.bind("<Map>", self._layout)
         self.canvas.bind("<Configure>", self._reveal_after_resize)
+
+    def destroy(self):
+        super().destroy()
+        # Tk removes its children but each Python widget keeps its master.
+        self.body = self.canvas = self.vertical = self.horizontal = None
 
     def reserve_vertical_space(self, reserve):
         if self.reserve_scrollbar == reserve:
@@ -211,17 +285,17 @@ class SettingsPage(ttk.Frame):
         self.canvas.configure(scrollregion=(0, 0, width, natural_h))
 
     def bind_controls(self):
-        def visit(widget):
-            # Comboboxes and spinboxes otherwise change the draft on wheel hover.
-            widget.bind("<MouseWheel>", self._wheel)
-            if isinstance(widget, (ttk.Entry, ttk.Button, ttk.Checkbutton, ttk.Scale, ttk.Notebook, tk.Radiobutton)):
-                widget.bind("<FocusIn>", self._reveal, add="+")
-                widget.bind("<<RevealInput>>", self._reveal)
-            for child in widget.winfo_children():
-                visit(child)
-
-        visit(self.body)
+        self._bind_tree(self.body)
         self.canvas.bind("<MouseWheel>", self._wheel)
+
+    def _bind_tree(self, widget):
+        # Comboboxes and spinboxes otherwise change the draft on wheel hover.
+        widget.bind("<MouseWheel>", self._wheel)
+        if isinstance(widget, (ttk.Entry, ttk.Button, ttk.Checkbutton, ttk.Scale, ttk.Notebook, tk.Radiobutton)):
+            widget.bind("<FocusIn>", self._reveal, add="+")
+            widget.bind("<<RevealInput>>", self._reveal)
+        for child in widget.winfo_children():
+            self._bind_tree(child)
 
     def _wheel(self, event):
         if event.delta and self.vertical.winfo_ismapped():

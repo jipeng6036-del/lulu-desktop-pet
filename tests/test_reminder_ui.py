@@ -1,3 +1,4 @@
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 import tkinter as tk
@@ -8,7 +9,7 @@ from unittest.mock import Mock, patch
 from lulu_pet.displays import Rect
 from lulu_pet.life_reminders import KINDS, ReminderOptions
 from lulu_pet.reminder_surface import PAPER
-from lulu_pet.reminder_window import ReminderWindow
+from lulu_pet.reminder_window import ReminderWindow, reminder_label
 from lulu_pet.reminder_panel import ReminderPanel
 
 
@@ -52,6 +53,81 @@ class ReminderUiTests(unittest.TestCase):
         self.assertGreaterEqual(widget.winfo_rootx(), canvas.winfo_rootx())
         self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),
                              canvas.winfo_rootx()+canvas.winfo_width())
+
+    def test_inline_pair_can_fit_both_rows_without_smaller_text_or_controls(self):
+        self.root.tk.call("tk", "scaling", 1.965*96/72)
+        kinds = ("water", "meal")
+        for standard in (False, True):
+            with self.subTest(standard=standard), closing(
+                    ReminderWindow(self.root, Mock(), standard=standard, asset_root=ASSETS)) as prompt:
+                prompt.show(kinds, 2, Rect(0, 0, 1600, 1800))
+                self.root.update()
+
+                def controls():
+                    return [(widget.winfo_reqwidth(), widget.winfo_reqheight()) for kind in kinds
+                            for widget in (prompt.labels[kind], prompt.titles[kind], prompt.buttons[kind, "done"],
+                                           prompt.buttons[kind, "skip"], prompt.snooze_buttons[kind])]
+
+                original = controls()
+                large_art = prompt.illustrations["water"].height()
+                original_height = prompt.frame.winfo_reqheight()
+                gutters = original_height-sum(card.winfo_reqheight() for card in prompt.cards.values())
+                # Scaling the Tk text doesn't change the native title bar.
+                # Allow eight logical pixels of padding around actual text.
+                chrome = sum(prompt.frame_padding)+2*prompt.rim
+                content = max(w.winfo_reqheight() for k in kinds
+                              for w in (prompt.labels[k].master, prompt.buttons[k, "done"].master))
+                short = Rect(0, 0, 1600, round((chrome+gutters+2*(content+32))/.42))
+                prompt.show(kinds, 2, short)
+                self.root.update()
+                self.assertFalse(prompt.scrollbar.winfo_ismapped())
+                self.assertLessEqual(prompt.window.winfo_height()+sum(prompt.frame_padding), round(short.height*.42))
+                self.assertEqual(controls(), original)
+                for kind in kinds:
+                    self.assert_in_canvas(prompt, prompt.cards[kind])
+                    self.assert_in_canvas(prompt, prompt.illustration_widgets[kind])
+                    self.assert_in_canvas(prompt, prompt.buttons[kind, "skip"])
+                    self.assertGreaterEqual(prompt.illustrations[kind].height(),
+                                            min(large_art, prompt.labels[kind].master.winfo_reqheight()))
+                small_art = prompt.illustrations["water"].height()
+                self.assertLess(prompt.frame.winfo_reqheight(), original_height)
+                before_x = [prompt.snooze_buttons[k].winfo_rootx() for k in kinds]
+                prompt.snooze_buttons["meal"].invoke()
+                self.root.update()
+                self.assertEqual([prompt.snooze_buttons[k].winfo_rootx() for k in kinds], before_x)
+                for option in ("later5", "later", "later15"):
+                    self.assert_in_canvas(prompt, prompt.buttons["meal", option])
+                self.assertEqual(prompt.illustrations["water"].height(), small_art)
+                prompt.snooze_buttons["meal"].invoke()
+                self.root.update()
+                self.assertEqual(prompt.canvas.yview(), (0., 1.))
+                self.assert_in_canvas(prompt, prompt.cards["meal"])
+                prompt.show(kinds, 2, Rect(0, 0, 1600, 1800))
+                self.root.update()
+                self.assertEqual(prompt.illustrations["water"].height(), large_art)
+
+    def test_short_work_area_preserves_readability_and_reveals_first_rows_snooze_choices(self):
+        self.root.tk.call("tk", "scaling", 2*96/72)
+        for standard in (False, True):
+            with self.subTest(standard=standard), closing(
+                    ReminderWindow(self.root, Mock(), standard=standard, asset_root=ASSETS)) as prompt:
+                kinds = ("water", "meal")
+                prompt.show(kinds, 1, Rect(0, 0, 450, 560))
+                self.root.update()
+                height = sum(prompt.frame_padding)+2*prompt.rim+prompt.cards["water"].winfo_reqheight()+16
+                prompt.show(kinds, 1, Rect(0, 0, 450, height))
+                self.root.update()
+                self.assertTrue(prompt.scrollbar.winfo_ismapped())
+                self.assert_in_canvas(prompt, prompt.snooze_buttons["water"])
+                prompt.snooze_buttons["water"].invoke()
+                self.root.update()
+                self.assertLessEqual(prompt.window.winfo_height()+sum(prompt.frame_padding), height)
+                for option in ("later5", "later", "later15"):
+                    self.assert_in_canvas(prompt, prompt.buttons["water", option])
+                prompt.snooze_buttons["water"].invoke()
+                self.root.update()
+                self.assert_in_canvas(prompt, prompt.snooze_buttons["water"])
+                self.assertEqual(prompt.canvas.yview()[0], 0)
 
     def combined(self, standard=True, kinds=("water", "toilet", "rest"), area=None):
         pending = list(kinds)
@@ -194,6 +270,24 @@ class ReminderUiTests(unittest.TestCase):
                 finally:
                     prompt.close()
 
+    def test_double_click_on_snooze_cannot_select_a_different_action_that_moved_under_it(self):
+        for standard in (False, True):
+            with self.subTest(standard=standard):
+                prompt, choices = self.combined(standard=standard, kinds=("water", "meal"))
+                with closing(prompt):
+                    def click(widget, at, x):
+                        for event, time in (("<ButtonPress-1>", at), ("<ButtonRelease-1>", at+15)):
+                            widget.event_generate(event, time=time, x=12, y=12, rootx=x, rooty=140)
+                        self.root.update()
+
+                    click(prompt.snooze_buttons["water"], 100, 540)
+                    self.assertEqual(prompt.open_snooze, "water")
+                    click(prompt.buttons["water", "later"], 250, 540)
+                    self.assertEqual(choices, [])
+                    self.assertEqual(prompt.open_snooze, "water")
+                    click(prompt.buttons["water", "later"], 335, 570)
+                    self.assertEqual(choices, [("water", "later")])
+
     def test_200_percent_decorated_window_shows_first_row_and_scrolls_to_focused_actions(self):
         self.root.tk.call("tk", "scaling", 2*96/72)
         area = Rect(0, 0, 450, 350)
@@ -314,6 +408,182 @@ class ReminderUiTests(unittest.TestCase):
                 prompt.show(("water",), 1, self.area)
                 self.root.update_idletasks()
                 self.assertEqual(window.winfo_y()+window.winfo_height()+8,self.root.winfo_y())
+            prompt.close()
+
+    def test_short_screen_puts_following_reminders_beside_the_pet_even_after_expansion(self):
+        self.root.overrideredirect(True)
+        for area in (Rect(0, 0, 1280, 480), Rect(-1280, -180, 1280, 480)):
+            for x in (area.x, area.right-288):
+                with self.subTest(area=area, pet_x=x):
+                    self.root.geometry(f"288x312+{x}+{area.y+84}")
+                    self.root.update()
+                    prompt = ReminderWindow(self.root, Mock(), display_size="compact", display_position="pet")
+                    try:
+                        prompt.show(("water",), 1, area)
+                        for expanded in (False, True):
+                            if expanded:
+                                prompt.snooze_buttons["water"].invoke()
+                            self.root.update()
+                            card = prompt.window
+                            border, caption = prompt.frame_padding
+                            right = card.winfo_x()+card.winfo_width()+2*border
+                            bottom = card.winfo_y()+card.winfo_height()+caption+border
+                            self.assertGreaterEqual(card.winfo_x(), area.x)
+                            self.assertGreaterEqual(card.winfo_y(), area.y)
+                            self.assertLessEqual(right, area.right)
+                            self.assertLessEqual(bottom, area.bottom)
+                            if x == area.x:
+                                self.assertGreaterEqual(card.winfo_x(), x+288+8)
+                            else:
+                                self.assertLessEqual(right+8, x)
+                    finally:
+                        prompt.close()
+
+    def test_following_card_can_narrow_on_either_side_of_a_centered_pet(self):
+        self.root.overrideredirect(True)
+        self.root.tk.call("tk", "scaling", 2.)
+        for area in (Rect(0, 0, 1280, 480), Rect(-1280, -180, 1280, 480)):
+            for standard in (False, True):
+                with self.subTest(area=area, standard=standard):
+                    pet = Rect(area.x+496, area.y+84, 288, 312)
+                    self.root.geometry(f"288x312+{pet.x}+{pet.y}")
+                    self.root.update()
+                    response = Mock()
+                    prompt = ReminderWindow(self.root, response, standard=standard, display_size="prominent",
+                                            display_position="pet", asset_root=ASSETS)
+                    try:
+                        for expanded in (False, True):
+                            prompt.show(("water", "rest"), 4, area)
+                            if expanded:
+                                prompt.snooze_buttons["water"].invoke()
+                            self.root.update()
+                            card = prompt.window
+                            border, caption = prompt.frame_padding
+                            outer = Rect(card.winfo_x(), card.winfo_y(), card.winfo_width()+2*border,
+                                         card.winfo_height()+border+caption)
+                            self.assertEqual(pet.overlap(outer), 0)
+                            self.assertEqual(area.overlap(outer), outer.width*outer.height)
+                            self.assertTrue(outer.right+8 <= pet.x or outer.x >= pet.right+8)
+                            for name in ("done", "skip", "later15") if expanded else ("done", "skip"):
+                                button = prompt.buttons["water", name]
+                                self.assertTrue(button.winfo_viewable())
+                                self.assertEqual(button.winfo_width(), button.winfo_reqwidth())
+                                self.assertLessEqual(button.winfo_rootx()+button.winfo_width(),
+                                                     prompt.canvas.winfo_rootx()+prompt.canvas.winfo_width())
+                        prompt.show(("water", "rest"), 4, area)
+                        self.assertEqual(prompt.open_snooze, "water")
+                        prompt.buttons["water", "later15"].invoke()
+                        response.assert_called_once_with("water", "later15", 4)
+                    finally:
+                        prompt.close()
+
+    def test_following_card_does_not_switch_sides_when_the_pet_moves_one_pixel(self):
+        self.root.overrideredirect(True)
+        self.root.tk.call("tk", "scaling", 2.)
+        area = Rect(0, 0, 1280, 480)
+        prompt = ReminderWindow(self.root, Mock(), asset_root=ASSETS, display_position="pet")
+        try:
+            for x in (487, 488, 494, 496, 497, 496):
+                self.root.geometry(f"288x312+{x}+84")
+                self.root.update()
+                prompt.show(("water", "rest"), 4, area)
+                self.root.update()
+                self.assertGreaterEqual(prompt.window.winfo_x(), x+288, x)
+            self.root.geometry("288x312+900+84")
+            self.root.update()
+            prompt.show(("water", "rest"), 4, area)
+            self.root.update()
+            self.assertLessEqual(prompt.window.winfo_x()+prompt.window.winfo_width(), 900)
+        finally:
+            prompt.close()
+
+    def test_single_decorated_reminder_needs_no_reserved_scrollbar_on_short_high_dpi_screen(self):
+        self.root.overrideredirect(True)
+        self.root.tk.call("tk", "scaling", 1.965*96/72)
+        self.root.geometry("288x312+496+84")
+        self.root.update()
+        area = Rect(0, 0, 1280, 480)
+        prompt = ReminderWindow(self.root, Mock(), standard=True, asset_root=ASSETS, display_position="pet")
+        try:
+            prompt.show(("rest",), 4, area)
+            prompt.snooze_buttons["rest"].invoke()
+            self.root.update()
+            card = prompt.window
+            edge, caption = prompt.frame_padding
+            outer = Rect(card.winfo_x(), card.winfo_y(), card.winfo_width()+2*edge,
+                         card.winfo_height()+edge+caption)
+            self.assertFalse(prompt.scrollbar.winfo_ismapped())
+            self.assertEqual(outer.overlap(Rect(496, 84, 288, 312)), 0)
+            self.assert_in_canvas(prompt, prompt.buttons["rest", "later15"])
+        finally:
+            prompt.close()
+
+    def test_held_snooze_keeps_keyboard_focus_when_following_switches_to_a_narrow_layout(self):
+        self.root.overrideredirect(True)
+        self.root.tk.call("tk", "scaling", 2.)
+        area = Rect(0, 0, 1280, 480)
+        self.root.geometry("288x312+0+84")
+        self.root.update()
+        response = Mock()
+        prompt = ReminderWindow(self.root, response, standard=True, asset_root=ASSETS, display_position="pet")
+        try:
+            prompt.show(("water", "rest"), 4, area)
+            prompt.snooze_buttons["water"].invoke()
+            choice = prompt.buttons["water", "later15"]
+            choice.focus_force()
+            self.root.update()
+            choice.event_generate("<KeyPress-space>")
+            self.assertTrue(choice.key_down)
+            initial = prompt.window.winfo_width()
+            self.root.geometry("288x312+496+84")
+            self.root.update()
+            prompt.show(("water", "rest"), 4, area)
+            self.root.update()
+            self.assertLess(prompt.window.winfo_width(), initial)
+            new_choice = prompt.buttons["water", "later15"]
+            self.assertIsNot(new_choice, choice)
+            self.assertIs(self.root.focus_get(), new_choice)
+            self.assertTrue(new_choice.focused and new_choice.key_down)
+            self.assert_in_canvas(prompt, new_choice)
+            response.assert_not_called()
+            new_choice.event_generate("<KeyRelease-space>")
+            self.root.update()
+            response.assert_called_once_with("water", "later15", 4)
+        finally:
+            prompt.close()
+
+    def test_narrow_work_break_wraps_at_the_pause_and_preserves_the_message(self):
+        self.root.tk.call("tk", "scaling", 2.)
+        prompt = ReminderWindow(self.root, Mock(), asset_root=ASSETS)
+        try:
+            prompt.show(("rest",), 1, Rect(0, 0, 536, 520))
+            self.root.update()
+            text = prompt.labels["rest"].cget("text")
+            self.assertEqual(text, "先歇一下，\n噜噜在这里等你")
+            self.assertEqual(text.replace("\n", ""), reminder_label("rest"))
+            self.assert_in_canvas(prompt, prompt.labels["rest"])
+        finally:
+            prompt.close()
+
+    def test_dense_snooze_buttons_stay_inside_the_rounded_tray_fill(self):
+        from PIL import ImageColor, ImageTk
+        self.root.tk.call("tk", "scaling", 1.965*96/72)
+        prompt = ReminderWindow(self.root, Mock(), asset_root=ASSETS)
+        try:
+            prompt.show(("toilet",), 1, Rect(0, 0, 536, 480))
+            prompt.snooze_buttons["toilet"].invoke()
+            self.root.update()
+            row, _ = prompt.snooze_rows["toilet"]
+            background = ImageTk.getimage(row.photo)
+            color = ImageColor.getrgb(row.fill)
+            for action in ("later5", "later15"):
+                button = prompt.buttons["toilet", action]
+                self.assert_in_canvas(prompt, button)
+                for x in (button.winfo_x(), button.winfo_x()+button.winfo_width()-1):
+                    for y in (button.winfo_y(), button.winfo_y()+button.winfo_height()-1):
+                        actual = background.getpixel((x, y))[:3]
+                        self.assertLessEqual(max(abs(p-q) for p, q in zip(actual, color)), 2)
+        finally:
             prompt.close()
 
     def test_kind_headers_have_distinct_text_and_colors(self):

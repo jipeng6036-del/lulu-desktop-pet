@@ -132,21 +132,21 @@ def illustration(size, kind, frame, tint, accent):
 
 
 class RowClicks:
-    """Keep the last click and a held Space across replacement of row widgets."""
+    """Do not let a double click answer another row or a newly exposed choice."""
 
     def __init__(self):
         self.last = None
         self.space_owner = None
 
-    def repeated(self, kind, event):
+    def repeated(self, action, event):
         if self.last is None:
             return False
-        row, timestamp, x, y = self.last
-        return (row != kind and (event.time-timestamp) % (1 << 32) < 500
+        previous, timestamp, x, y = self.last
+        return (previous != action and (event.time-timestamp) % (1 << 32) < 500
                 and abs(event.x_root-x) <= 5 and abs(event.y_root-y) <= 5)
 
-    def remember(self, kind, event):
-        self.last = kind, event.time, event.x_root, event.y_root
+    def remember(self, action, event):
+        self.last = action, event.time, event.x_root, event.y_root
 
 
 class PillButton(tk.Button):
@@ -242,7 +242,7 @@ class PillButton(tk.Button):
             self._paint()
 
     def _press(self, event):
-        if self._inside(event) and not self.clicks.repeated(self.kind, event):
+        if self._inside(event) and not self.clicks.repeated((self.kind, self.response), event):
             if self.keyboard:
                 self.focus_set()
             self.hover = self.pressed = True
@@ -255,7 +255,7 @@ class PillButton(tk.Button):
         self.hover = self._inside(event)
         self._paint()
         if invoke:
-            self.clicks.remember(self.kind, event)
+            self.clicks.remember((self.kind, self.response), event)
             self.invoke()
         return "break"
 

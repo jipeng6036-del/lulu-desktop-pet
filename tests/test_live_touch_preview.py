@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from lulu_pet.companion import Action
 import test_work_touch_preview as preview
@@ -54,7 +54,7 @@ class LiveTouchPreviewTests(unittest.TestCase):
         token = self.pet.animator.dense_token
         moved = self.event(137, 87)
         offset = self.pet.drag_offset
-        with patch.object(self.pet, "_place", wraps=self.pet._place) as place:
+        with patch.object(self.pet, "_place", new=Mock(wraps=self.pet._place)) as place:
             self.act(102.2, self.pet._on_drag, moved)
         point = place.call_args.args[0]
         self.assertTrue(self.pet.drag_active)

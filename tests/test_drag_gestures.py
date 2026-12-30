@@ -49,7 +49,7 @@ class DragGestureTests(unittest.TestCase):
             positions.append(self.root.winfo_x())
             paint()
         moved = SimpleNamespace(x_root=press.x_root + 44, y_root=press.y_root)
-        with patch.object(self.window, "_show_current_frame", side_effect=observe):
+        with patch.object(self.window, "_show_current_frame", new=observe):
             self.window._on_drag(moved)
         jobs = self.root.tk.call("after", "info")
         self.assertEqual(positions, [old_x + 44])

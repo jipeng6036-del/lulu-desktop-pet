@@ -11,6 +11,7 @@ from datetime import date
 from pathlib import Path
 
 from lulu_pet.movement import Point
+from lulu_pet.displays import Rect
 from lulu_pet.bond import Bond
 from lulu_pet.behavior_options import BehaviorOptions
 from lulu_pet.life_reminders import ReminderOptions, ReminderSnapshot
@@ -41,6 +42,10 @@ class Preferences:
     life_reminders: ReminderOptions = ReminderOptions()
     reminder_state: ReminderSnapshot = ReminderSnapshot()
     behavior: BehaviorOptions = BehaviorOptions()
+    # Needed only while an old origin-only nest awaits its missing screen.
+    nest_source_percent: int | None = None
+    # The desktop origin of a monitor can change between launches.
+    nest_work_area: Rect | None = None
 
 
 class PreferencesError(ValueError):
@@ -127,6 +132,16 @@ def _parse_preferences(payload):
                 or any(type(value) is not int or abs(value) > 1000000 for value in nest_anchor)):
             raise PreferencesError("Nest anchor must contain two integer coordinates")
         nest_anchor = Point(*nest_anchor)
+    nest_percent = payload.get("nest_source_percent")
+    if nest_percent is not None and (type(nest_percent) is not int or not 60 <= nest_percent <= 140):
+        raise PreferencesError("Original nest size must be an integer percentage between 60 and 140")
+    nest_area = payload.get("nest_work_area")
+    if nest_area is not None:
+        if (not isinstance(nest_area, list) or len(nest_area) != 4
+                or any(type(v) is not int or abs(v) > 1_000_000 for v in nest_area)
+                or nest_area[2] <= 0 or nest_area[3] <= 0):
+            raise PreferencesError("Nest work area must have an integer origin and positive dimensions")
+        nest_area = Rect(*nest_area)
     nest_display = payload.get("nest_display")
     if nest_display is not None and (not isinstance(nest_display, str) or not 1 <= len(nest_display) <= 128):
         raise PreferencesError("Invalid nest display")
@@ -165,7 +180,8 @@ def _parse_preferences(payload):
                        nest_position=nest_position,nest_enabled=nest_enabled,
                        nest_anchor=nest_anchor,nest_display=nest_display,interaction_frequency=frequency,
                        rest_minutes=rest_minutes,last_greeting_day=greeting_day,nest_color=nest_color,
-                       life_reminders=life_reminders,reminder_state=reminder_state,behavior=behavior)
+                       life_reminders=life_reminders,reminder_state=reminder_state,behavior=behavior,
+                       nest_source_percent=nest_percent, nest_work_area=nest_area)
 
 
 def save_preferences(path: Path, preferences: Preferences) -> None:
@@ -193,6 +209,11 @@ def save_preferences(path: Path, preferences: Preferences) -> None:
                "reminder_state": reminder_state,
                "behavior": asdict(preferences.behavior),
                "bond": asdict(preferences.bond)}
+    if preferences.nest_source_percent is not None:
+        payload["nest_source_percent"] = preferences.nest_source_percent
+    area = preferences.nest_work_area
+    if area is not None:
+        payload["nest_work_area"] = [area.x, area.y, area.width, area.height]
     if path.is_file():
         # Do not replace a truncated or newer profile with the fallback
         # defaults. Validate the same bytes used for migration backups.

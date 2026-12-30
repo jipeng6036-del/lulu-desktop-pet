@@ -4,13 +4,14 @@ from copy import deepcopy
 import sys
 import tkinter as tk
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_desktop_window_v3 as desktop_tests
 import test_life_controller as life_tests
 from lulu_pet.companion import Companion
 from lulu_pet.reminder_window import ReminderWindow
 from lulu_pet.rest_window import RestWindow
+from window_test_support import fail_call
 
 
 class OverlayRecoveryTests(unittest.TestCase):
@@ -31,7 +32,8 @@ class OverlayRecoveryTests(unittest.TestCase):
             original = prompt.region
             errors = []
             with (patch.object(self.root, "report_callback_exception", side_effect=lambda *e: errors.append(e)),
-                  patch("lulu_pet.reminder_window.round_window", side_effect=OSError("shape rejected")) as shape):
+                  patch("lulu_pet.reminder_window.round_window",
+                        new=Mock(side_effect=fail_call(OSError, "shape rejected"))) as shape):
                 # Hold the timer until both native Configure events arrive.
                 prompt.region_retry_ms = 30000
                 prompt.show(("water", "toilet"), 7, area)
@@ -52,7 +54,7 @@ class OverlayRecoveryTests(unittest.TestCase):
                 self.assertNotEqual(prompt.region, original)
                 self.assertEqual(prompt.region[:2], (prompt.window.winfo_width(), prompt.window.winfo_height()))
                 self.assertEqual(errors, [])
-                shape.side_effect = tk.TclError("region temporarily unavailable")
+                shape.side_effect = fail_call(tk.TclError, "region temporarily unavailable")
                 prompt.show(("water",), 7, area)
                 self.root.update()
                 job = prompt.region_job
@@ -72,7 +74,7 @@ class OverlayRecoveryTests(unittest.TestCase):
         self.root.update()
         card = w.rest_window
         self.assertTrue(card.visible)
-        with patch("lulu_pet.reminder_surface._region_api", side_effect=OSError("no round region")):
+        with patch("lulu_pet.reminder_surface._region_api", new=fail_call(OSError, "no round region")):
             with patch("time.monotonic", return_value=now):
                 card.buttons[0].invoke()
             self.root.update()
@@ -90,7 +92,7 @@ class OverlayRecoveryTests(unittest.TestCase):
         now = w._now()
         w._start_rest_now()
         broken, deadline = w.rest_window, w.rest_session.rest_until
-        with patch.object(RestWindow, "show", side_effect=OSError("cannot place")) as show:
+        with patch.object(RestWindow, "show", side_effect=fail_call(OSError, "cannot place")) as show:
             w._sync_rest_window(now+5)
             self.assertFalse(broken.window.winfo_exists())
             self.assertIsNone(w.rest_window)
@@ -102,10 +104,10 @@ class OverlayRecoveryTests(unittest.TestCase):
 
     def test_failed_construction_does_not_leave_an_invisible_toplevel(self):
         children = self.root.winfo_children()
-        with patch("lulu_pet.rest_window.set_tool_window", side_effect=OSError("unavailable")):
+        with patch("lulu_pet.rest_window.set_tool_window", new=fail_call(OSError, "unavailable")):
             self.window._start_rest_now()
         self.assertEqual(self.root.winfo_children(), children)
-        with patch("lulu_pet.reminder_window.set_tool_window", side_effect=OSError("unavailable")):
+        with patch("lulu_pet.reminder_window.set_tool_window", new=fail_call(OSError, "unavailable")):
             with self.assertRaises(OSError):
                 ReminderWindow(self.root, lambda *args: None, asset_root=self.window.asset_root)
         self.assertEqual(self.root.winfo_children(), children)
@@ -116,7 +118,7 @@ class OverlayRecoveryTests(unittest.TestCase):
         self.tick(60)
         children = self.root.winfo_children()
         token = life.model.offer_token
-        with patch.object(ReminderWindow, "show", side_effect=OSError("unavailable")) as show:
+        with patch.object(ReminderWindow, "show", side_effect=fail_call(OSError, "unavailable")) as show:
             self.tick(62)
             self.tick(62.1)
             self.assertEqual(show.call_count, 1)
@@ -165,7 +167,7 @@ class OverlayRecoveryTests(unittest.TestCase):
             self.assertTrue(life.open_preview())
             preview = life.preview
             job = preview.job
-            with patch.object(preview.prompt, "show", side_effect=OSError("lost display")):
+            with patch.object(preview.prompt, "show", new=fail_call(OSError, "lost display")):
                 preview.prompt.buttons["water", "done"].invoke()
             self.assertTrue(preview.closed)
             self.assertNotIn(job, self.root.tk.call("after", "info"))
